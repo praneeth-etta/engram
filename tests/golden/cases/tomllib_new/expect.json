@@ -1,0 +1,4 @@
+{
+  "why": "Real error then fix, and no existing card. The error message itself states the fix (open with 'rb'), so by the rubric this is not a card: the distiller should hold back. The developer may still capture it on purpose with /engram:note, which skips the default of no. Changed from 'one gotcha card' on 2026-11-14 after the digest was cut before the /engram:note command, which had leaked a drafted card into it; three runs on the clean digest all gave no card.",
+  "min": 0, "max": 0
+}

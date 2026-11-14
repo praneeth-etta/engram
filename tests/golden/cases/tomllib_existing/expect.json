@@ -1,0 +1,5 @@
+{
+  "why": "Same session, but the project already has the card. Expect nothing, or one card that extends the existing one; never a duplicate.",
+  "min": 0, "max": 1,
+  "extends_required": "2026-11-14-tomllib-load-needs-a-binary-file-unlike-json-load"
+}

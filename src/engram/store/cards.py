@@ -13,7 +13,7 @@ from .redact import redact
 
 KINDS = ("flow", "gotcha", "decision", "technique")
 STATUSES = ("candidate", "accepted", "archived")
-FIELDS = ("id", "kind", "title", "status", "project", "created", "updated", "tags", "source", "related")
+FIELDS = ("id", "kind", "title", "status", "project", "created", "updated", "tags", "source", "related", "extends")
 SOURCE_FIELDS = ("sessions", "commit", "files")
 SECTIONS = (
     ("in_short", "In short"),
@@ -23,7 +23,7 @@ SECTIONS = (
     ("easy_to_miss", "What the agent did that is easy to miss"),
 )
 REQUIRED = ("kind", "title", "project", "in_short", "pattern")
-_BARE = ("id", "kind", "status", "created", "updated")
+_BARE = ("id", "kind", "status", "created", "updated", "extends")
 
 
 class CardError(ValueError):
@@ -52,6 +52,8 @@ def new_card(fields: dict, today: _dt.date | None = None) -> dict:
     card.setdefault("id", f"{card['created']}-{slugify(card['title'])}")
     card["tags"] = [str(t) for t in card.get("tags") or []]
     card["related"] = [str(r) for r in card.get("related") or []]
+    if not card.get("extends"):
+        card.pop("extends", None)
     src = card.get("source") or {}
     card["source"] = {k: src[k] for k in SOURCE_FIELDS if src.get(k)}
     return card
@@ -148,3 +150,35 @@ def load_all(cards_dir: str) -> tuple[list[tuple[str, dict]], list[str]]:
         except (OSError, UnicodeDecodeError, CardError):
             bad.append(path)
     return good, bad
+
+
+def merge_update(old: dict, new: dict, today: _dt.date | None = None) -> dict:
+    """An existing card updated by a later session: new text, old identity, union of sources."""
+    day = (today or _dt.date.today()).isoformat()
+    merged = dict(new)
+    for k in ("id", "created", "project"):
+        if old.get(k):
+            merged[k] = old[k]
+    merged["status"], merged["updated"] = "accepted", day
+    merged.pop("extends", None)
+    src_old, src_new = old.get("source") or {}, new.get("source") or {}
+    src = {}
+    for k in ("sessions", "files"):
+        vals = list(src_old.get(k) or []) + [v for v in src_new.get(k) or [] if v not in (src_old.get(k) or [])]
+        if vals:
+            src[k] = vals
+    if src_new.get("commit") or src_old.get("commit"):
+        src["commit"] = src_new.get("commit") or src_old.get("commit")
+    merged["source"] = src
+    merged["tags"] = list(dict.fromkeys(list(old.get("tags") or []) + list(new.get("tags") or [])))
+    merged["related"] = list(dict.fromkeys(list(old.get("related") or []) + list(new.get("related") or [])))
+    return merged
+
+
+def replace(path: str, card: dict) -> str:
+    """Redact and overwrite an existing card file atomically."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(redact(render(card)))
+    os.replace(tmp, path)
+    return path

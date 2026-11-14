@@ -1,0 +1,1 @@
+- 2026-11-14-tomllib-load-needs-a-binary-file-unlike-json-load | gotcha | tomllib.load needs a binary file, unlike json.load | tomllib.load() raises TypeError if you pass it a file opened in text mode. Open the file with "rb", or read the text yourself and pass it to tomllib.loads(text).

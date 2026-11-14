@@ -1,0 +1,67 @@
+"""Expected values were read by eye from the scrubbed fixtures (see fixtures/transcripts/README.md)."""
+import collections
+import json
+import os
+import tempfile
+import unittest
+
+import _path  # noqa: F401
+from engram.transcript import parse
+
+FIX = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "transcripts")
+ERR = os.path.join(FIX, "error_recovery", "d9243d7c-1726-4da8-acae-f62e59181d93.jsonl")
+NOTE = os.path.join(FIX, "skill_note_find", "0953ac6d-0513-4e99-a6ae-da6ad16ec9e0.jsonl")
+HEADLESS = os.path.join(FIX, "headless_subagent", "9a2303bc-3eae-47d2-9250-3107d302ce5c.jsonl")
+
+
+def kinds(events):
+    return collections.Counter(e.kind for e in events)
+
+
+class ParseTest(unittest.TestCase):
+    def test_error_recovery(self):
+        ev = parse.parse_file(ERR)
+        self.assertEqual(kinds(ev), {"prompt": 2, "tool_call": 2, "tool_result": 2, "text": 2})
+        results = [e for e in ev if e.kind == "tool_result"]
+        self.assertEqual([r.is_error for r in results], [True, False])  # blob copy not double-counted
+        self.assertIn("No such file or directory", results[0].text)
+        call = next(e for e in ev if e.kind == "tool_call")
+        self.assertEqual((call.name, call.input["command"]), ("Bash", "cat does-not-exist.txt"))
+        self.assertEqual(results[0].id, call.id)
+
+    def test_commands_and_injected_skill_text(self):
+        ev = parse.parse_file(NOTE)
+        self.assertEqual(kinds(ev), {"prompt": 2, "command": 3, "tool_call": 6, "tool_result": 6, "text": 6})
+        self.assertEqual([(e.name, e.text) for e in ev if e.kind == "command"],
+                         [("/engram:note", "the tomllib file mode issue"), ("/engram:find", "tomlib"),
+                          ("/engram:find", "tomlib")])
+        prompts = [e.text for e in ev if e.kind == "prompt"]
+        self.assertTrue(prompts[0].startswith("Write read_cfg.py"))  # leading whitespace stripped
+        self.assertEqual(prompts[1], "save the above note")
+        self.assertFalse(any("Base directory for this skill" in e.text for e in ev if e.kind in ("prompt", "text")))
+        self.assertEqual(sum(e.is_error for e in ev), 1)
+
+    def test_session_with_subagent(self):
+        ev = parse.parse_session(HEADLESS)
+        main = [e for e in ev if e.agent is None]
+        sub = [e for e in ev if e.agent is not None]
+        self.assertEqual(kinds(main), {"command": 1, "tool_call": 1, "tool_result": 1, "text": 1})
+        self.assertEqual(kinds(sub), {"prompt": 1, "tool_call": 1, "tool_result": 1, "text": 1})
+        self.assertEqual({e.agent for e in sub}, {"a745f769271c76cd5"})
+        self.assertEqual(next(e for e in sub if e.kind == "tool_call").name, "Read")
+
+    def test_tolerates_partial_and_odd_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "s.jsonl")
+            with open(p, "w") as f:
+                f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "hello"}}) + "\n")
+                f.write("not json\n")
+                f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "mystery"}]}}) + "\n")
+                f.write(json.dumps({"type": "user"}) + "\n")
+                f.write('{"type": "assistant", "mess')  # being written
+            self.assertEqual([(e.kind, e.text) for e in parse.parse_file(p)], [("prompt", "hello")])
+            self.assertEqual(parse.parse_file(os.path.join(d, "missing.jsonl")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
