@@ -1,0 +1,24 @@
+# Claude Code local settings
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Raw captures from experiments; scrub before moving anything into tests/
+dumps/
+*.dump.jsonl
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Local design spec; never commit
+HANDOFF.md
