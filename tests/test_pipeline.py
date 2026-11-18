@@ -30,6 +30,11 @@ class Base(unittest.TestCase):
         p = mock.patch.dict(os.environ, {"ENGRAM_HOME": self.home, "CLAUDE_PLUGIN_DATA": self.data})
         p.start()
         self.addCleanup(p.stop)
+        # Default mode is auto, which would start a worker that calls claude. Tests use manual unless they
+        # put the fake claude on PATH (see test_worker.py).
+        os.makedirs(self.home)
+        with open(os.path.join(self.home, "config.toml"), "w") as f:
+            f.write('mode = "manual"\n')
 
     def transcript(self, which):
         sid, src = which
@@ -59,7 +64,7 @@ class PipelineTest(Base):
         self.assertEqual([r["result"] for r in self.log()], ["pending", "dropped"])
         self.assertFalse(os.path.exists(os.path.join(self.data, "queue.jsonl")))
         self.assertEqual(msg, "engram: 1 session ready to distil. Run /engram:review.")
-        self.assertTrue(os.path.isdir(os.path.join(self.home, "cards")))  # first run creates ~/.engram
+        self.assertTrue(os.path.isdir(os.path.join(self.home, "cards")))  # init fills in ~/.engram
 
     def test_notice_once_a_day(self):
         self.enqueue(PASSING)
@@ -72,9 +77,8 @@ class PipelineTest(Base):
         self.assertIsNone(pipeline.on_session_start(self.data, today="2026-11-14"))
 
     def test_ignore_list(self):
-        os.makedirs(self.home)
         with open(os.path.join(self.home, "config.toml"), "w") as f:
-            f.write('ignore = ["client-*", "/secret/**"]\n')
+            f.write('mode = "manual"\nignore = ["client-*", "/secret/**"]\n')
         self.enqueue(PASSING, cwd="/home/dev/client-acme")
         self.enqueue(PASSING, cwd="/secret/proj/x", sid="other")
         pipeline.on_session_start(self.data)
@@ -160,7 +164,6 @@ class HookScriptTest(Base):
             self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""), name)
 
     def test_internal_error_is_logged_not_printed(self):
-        os.makedirs(self.home)
         os.makedirs(self.data)
         with open(os.path.join(self.data, "queue.jsonl"), "w") as f:
             f.write(json.dumps({"session_id": "s", "transcript_path": self.transcript(PASSING)}) + "\n")

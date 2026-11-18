@@ -7,36 +7,22 @@ Unit tests never run this file.
 import argparse
 import json
 import os
-import subprocess
 import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "src"))
 import golden  # noqa: E402
-
-ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PROMPT = os.path.join(ROOT, "prompts", "distill.md")
-
-# Same task the /engram:review skill gives its subagent.
-TASK = """Read the instructions in `{prompt}` and follow them exactly.
-The digest file is `{digest}`.
-Existing cards for this project:
-{context}"""
+from engram import distil  # noqa: E402
 
 
 def run_case(case, model):
-    task = TASK.format(prompt=PROMPT, digest=case["digest"], context=case["context"] or "none")
-    env = dict(os.environ, ENGRAM_DISTILLING="1")
     t0 = time.time()
-    r = subprocess.run(["claude", "-p", "--model", model, "--allowedTools", "Read", "--output-format", "json", task],
-                       capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=600)
-    try:
-        out = json.loads(r.stdout)
-    except ValueError:
-        out = {"result": r.stdout, "is_error": True}
-    reply = (out.get("result") or "").strip()
-    return {"case": case["name"], "reply": reply, "problems": golden.check(case["expect"], reply),
-            "cost_usd": out.get("total_cost_usd"), "seconds": round(time.time() - t0, 1), "exit": r.returncode}
+    context = [case["context"]] if case["context"] else []
+    r = distil.run_claude(distil.build_task(case["digest"], context), model)
+    problems = ([r["error"]] if r["error"] else []) + golden.check(case["expect"], r["reply"])
+    return {"case": case["name"], "reply": r["reply"], "problems": problems,
+            "cost_usd": r["cost_usd"], "seconds": round(time.time() - t0, 1), "exit": r["exit"]}
 
 
 def main():

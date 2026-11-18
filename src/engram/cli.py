@@ -27,6 +27,7 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from engram import distil  # noqa: E402
 from engram.store import cards, home, index  # noqa: E402
 
 
@@ -113,9 +114,6 @@ def cmd_find(args, stdin, out):
     return 0
 
 
-MAX_CARDS = 3
-
-
 def _data_dir(args):
     d = args.data or os.environ.get("CLAUDE_PLUGIN_DATA")
     if not d or "${" in d:
@@ -130,18 +128,6 @@ def _log(args, name, row):
         f.write(json.dumps(dict(row, t=time.time())) + "\n")
 
 
-def _digest_header(path):
-    head = {}
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            if not line.strip():
-                break
-            k, sep, v = line.partition(": ")
-            if sep:
-                head[k.strip()] = v.strip()
-    return head
-
-
 def cmd_config(args, stdin, out):
     print(json.dumps(home.load_config()), file=out)
     return 0
@@ -152,7 +138,7 @@ def cmd_pending(args, stdin, out):
     if not paths:
         print("no pending sessions", file=out)
     for p in paths:
-        h = _digest_header(p)
+        h = distil.digest_header(p)
         sid = os.path.basename(p)[:-3]
         print(f"{sid}  project={h.get('project', '?')}  time={h.get('time', '?')}", file=out)
         print(f"  {p}", file=out)
@@ -161,13 +147,8 @@ def cmd_pending(args, stdin, out):
 
 
 def cmd_context(args, stdin, out):
-    loaded, _ = cards.load_all(home.cards_dir())
-    mine = [c for _, c in loaded if c.get("project") == args.project and c.get("status") != "archived"]
-    if not mine:
-        print(f"no existing cards for project {args.project}", file=out)
-    for c in mine:
-        short = " ".join(str(c.get("in_short", "")).split())[:240]
-        print(f"- {c.get('id')} | {c.get('kind')} | {c.get('title')} | {short}", file=out)
+    lines = distil.context_lines(args.project)
+    print("\n".join(lines) if lines else f"no existing cards for project {args.project}", file=out)
     return 0
 
 
@@ -176,39 +157,17 @@ def cmd_add_candidates(args, stdin, out):
     if not re.fullmatch(r"[\w-]+", sid):
         print("error: bad session id", file=out)
         return 2
-    digest = os.path.join(_data_dir(args), "pending", f"{sid}.md")
-    project = _digest_header(digest).get("project") if os.path.isfile(digest) else None
-    existing = {c.get("id") for _, c in cards.load_all(home.cards_dir())[0]}
     try:
-        data = json.loads(stdin.read())
-        items = data.get("cards") if isinstance(data, dict) else None
-        if not isinstance(items, list):
-            raise ValueError('expected {"cards": [...]}')
-        built = []
-        for item in items[:MAX_CARDS]:
-            if not isinstance(item, dict):
-                raise ValueError("each card must be an object")
-            f = dict(item, status="candidate")
-            f.setdefault("project", project or "unknown")
-            src = dict(f.get("source") or {})
-            src["sessions"] = list(dict.fromkeys(list(src.get("sessions") or []) + [sid]))
-            f["source"] = src
-            if f.get("extends") not in existing:
-                f.pop("extends", None)
-            built.append(cards.new_card(f))
-    except (ValueError, cards.CardError) as e:
+        written, dropped = distil.add_candidates(_data_dir(args), sid, stdin.read())
+    except distil.CandidateError as e:
         print(f"error: {e} (nothing written; the digest is kept)", file=out)
         return 2
-    os.makedirs(home.inbox_dir(), exist_ok=True)
-    for c in built:
-        print(cards.write(home.inbox_dir(), c), file=out)
-    if not built:
+    for p in written:
+        print(p, file=out)
+    if not written:
         print("no cards for this session", file=out)
-    if len(items) > MAX_CARDS:
-        print(f"note: kept the first {MAX_CARDS} of {len(items)} cards", file=out)
-    if os.path.isfile(digest):
-        os.remove(digest)
-    _log(args, "distil.log.jsonl", {"session_id": sid, "cards": len(built)})
+    if dropped:
+        print(f"note: kept the first {distil.MAX_CARDS} of {distil.MAX_CARDS + dropped} cards", file=out)
     return 0
 
 

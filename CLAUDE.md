@@ -53,4 +53,4 @@ Past sessions are never read on install. Backfill runs only when asked, after a 
 
 ## Status
 
-Early development. The treasury, `/engram:note`, `/engram:find`, session queueing and gating, and `/engram:review` work. Background distilling, backfill, and tidy are not built yet; until then every session is distilled in `/engram:review`.
+Early development. The treasury, `/engram:note`, `/engram:find`, session queueing and gating, background distilling in `auto` mode, and `/engram:review` work. Backfill and tidy are not built yet.
