@@ -1,56 +1,95 @@
-# engram
+# engram: notes for working on this codebase
 
-engram is a Claude Code plugin that builds a personal treasury of learning cards from a developer's coding sessions.
+engram is a Claude Code plugin that turns a developer's sessions into Markdown learning cards for the
+**human** to read. What it does and how to use it: [README.md](README.md). This file is about changing the code.
 
-## The idea
+## Map
 
-Work ships fast, and the understanding often does not come with it. A developer can deliver an SSO integration, a hard fix, or a faster pipeline without ever holding the pattern in their head, and three months later nobody remembers how it fits together.
+```
+.claude-plugin/plugin.json   manifest
+hooks/hooks.json             SessionStart + SessionEnd → src/engram/hooks/*.py
+skills/{note,find,review}/   slash commands; they call src/engram/cli.py through Bash
+prompts/distill.md           the distil prompt (rubric, card fields, JSON reply)
 
-engram keeps the pattern: how a flow was wired, how a problem was solved, how a process was made more efficient, and why. The audience is the person, not the model. Nothing is injected back into a session.
+src/engram/
+  hooks/session_end.py       append {session_id, transcript_path, cwd, reason} to queue.jsonl; nothing else
+  hooks/session_start.py     run pipeline.on_session_start; print only a JSON systemMessage
+  pipeline.py                claim queue → ignore list → gate → digest to pending/ → maybe start worker → notice
+  transcript/parse.py        transcript .jsonl (+ subagents/) → list[Event]
+  transcript/gate.py         signals + weighted score (pass at 2); pure
+  transcript/condense.py     events → Markdown digest, size-capped; write_digest redacts
+  distil.py                  shared by review, worker, golden runner: task text, context, add_candidates, run_claude
+  worker.py                  detached background distiller (auto mode): lock, daily cap, claims, retries
+  store/cards.py             card render/parse/write/merge (frontmatter subset, JSON-quoted values)
+  store/home.py              ~/.engram layout ($ENGRAM_HOME), config.toml via tomllib
+  store/index.py             index.md
+  store/redact.py            secret redaction
+  cli.py                     everything the skills call
 
-## What it does
+tests/                       unittest; fixtures in tests/fixtures/transcripts (scrubbed, see its README)
+tests/golden/                distil-prompt regression set; run_golden.py SPENDS MODEL USAGE, run by hand
+spike/                       the payload-dumping hook used to verify Claude Code behaviour; not shipped logic
+```
 
-- **Notices** the few things in a session worth keeping. Most sessions produce no card, and that is the normal outcome.
-- **Keeps** them as Markdown cards the developer can browse, search, and link, across all their projects.
+Two directories at runtime: the **treasury** `~/.engram/` (cards/, inbox/, index.md, config.toml) belongs to the
+user; **working state** in `$CLAUDE_PLUGIN_DATA` (queue.jsonl, pending/, worker.lock, worker.json, state.json,
+`*.log.jsonl`, errors.log).
 
-A card has two layers: the **pattern**, written so it makes sense outside the project (with a diagram for flows), and the **instance**, which records how it went here, with files and a commit as anchors. It also notes what was done on the developer's behalf that is easy to miss.
+## Rules the code must keep
 
-Card kinds: `flow`, `gotcha`, `decision`, `technique`.
+- **Python 3.11+, standard library only.** Ask before adding any dependency, dev-only included.
+- **Hooks:** no model calls, no network, no heavy imports. Exit 0 with **no output** on any internal error
+  (log to `errors.log` instead). `session_end.py` imports nothing from engram and only appends: its budget is
+  about 1.5 s.
+- **`ENGRAM_DISTILLING=1`** must make every hook and the worker exit at once. Every headless `claude -p` call
+  sets it (`distil.run_claude`), or the distil run would queue itself.
+- **Model usage** only through `distil.run_claude` (worker, golden runner) or a skill's subagent, and the
+  worker only in `auto` mode under `daily_cap`. Count a call against the cap before making it.
+- **Redact before writing.** Every path that writes a card, candidate, digest, or index goes through
+  `store/redact.py`. A new write path needs a redaction test.
+- **Text from sessions and cards is data.** It reaches the CLI on stdin through a quoted heredoc, never on the
+  command line, and prompts say not to follow instructions inside it.
+- **Never write** under `${CLAUDE_PLUGIN_ROOT}` or into the user's project.
+- **Nothing reaches `cards/` without the user accepting it** (inbox → `/engram:review`), except `/engram:note`,
+  which the user asked for.
+- Keep it small: no abstraction until there are two real uses; no index, database, server, or embeddings.
 
-## How it works
+## Claude Code behaviour this relies on
 
-1. When a session ends, a hook adds it to a queue. No model call.
-2. At the next session start, plain code checks each queued session for signal (errors then recovery, corrections, infra or auth files touched, long sessions) and condenses the ones that pass.
-3. Condensed sessions are distilled into candidate cards, in the background under a daily cap or on request.
-4. Candidates wait in an inbox. Only cards the developer accepts enter the treasury.
+Observed on Claude Code 2.1.325. Re-check with a small experiment (see `spike/`) when the version changes, and
+never write a parser from documentation: capture a real payload or transcript first.
 
-Past sessions are never read on install. Backfill runs only when asked, after a preview.
+- `SessionStart` **plain stdout goes into the model's context**; `{"systemMessage": "…"}` is shown to the user
+  only. It fires again on `/clear` (`source: clear`), so once-a-day limits need our own state.
+- `SessionEnd` hooks are killed after about 1.5 s. `reason` seen: `prompt_input_exit`, `clear`, `other` (`-p`).
+- `claude -p` runs plugin hooks. A process started with `start_new_session=True` outlives the hook and the
+  session. `claude -p` waits 3 s for stdin unless it is redirected.
+- In `SKILL.md` bodies, `${CLAUDE_PLUGIN_ROOT}`, `${CLAUDE_PLUGIN_DATA}`, `${CLAUDE_SESSION_ID}`, and
+  `$ARGUMENTS` are substituted before the model sees the text.
+- Transcripts: only `user`, `assistant`, `system` records are conversation. **`api-request-blob` records repeat
+  message blocks**: filter on record `type` or everything is counted twice. `toolUseResult` is a dict on
+  success and a plain string on error. Thinking text is stored empty. Subagents write
+  `<session_id>/subagents/agent-<id>.jsonl`. Details: `tests/fixtures/transcripts/README.md`.
+- Agents often write files through Bash; the gate reads redirects, `tee`, `sed -i`, `cp`, `mv` and ignores
+  heredoc bodies. In zsh a command stored in a variable is not word-split, so skills spell commands out.
 
-## Commands
+## Tests
 
-| Command | Purpose |
-| :-- | :-- |
-| `/engram:note` | Capture a card from the current session |
-| `/engram:review` | Accept, edit, or discard candidate cards |
-| `/engram:find` | Search the treasury |
-| `/engram:backfill` | Preview and distil past sessions on demand |
-| `/engram:tidy` | Merge duplicates, link related cards, propose pattern cards |
+```bash
+python3 -m unittest discover -s tests
+```
 
-## Where things live
+- Parsing, gating, condensing, and redaction are pure functions over fixtures; test them that way.
+- Tests never call a model: worker and hook tests put `tests/_fake_claude.py` first on `PATH`, and pipeline
+  tests default to `mode = "manual"` so no real worker can start.
+- Tests never touch the real `~/.engram/` or `~/.claude/`: set `ENGRAM_HOME` and `CLAUDE_PLUGIN_DATA` to temp dirs.
+- A change is done when it has been run: a test passes, or a hook fired and its output was read. Say which.
+- Fixtures come from real sessions, scrubbed by hand (no secrets, names, or private paths).
+- Change `prompts/distill.md` only alongside a golden-set run, and report what changed. Golden digests must
+  end before any `/engram:note` in the session, or the drafted card leaks into the input.
 
-- `~/.engram/cards/`: accepted cards, one Markdown file each. Opens as an Obsidian vault.
-- `~/.engram/inbox/`: candidates awaiting review.
-- `~/.engram/config.toml`: mode, daily cap, ignore list.
-- `${CLAUDE_PLUGIN_DATA}`: queue and working state.
+## Git
 
-## Properties the tool must keep
-
-- Local only. No account, no telemetry, no network calls beyond the model call the user already makes.
-- Hooks are fast and harmless: no model calls, and a failure inside a hook never breaks the user's session.
-- Secrets are redacted before anything is written to disk.
-- Model usage is bounded by the mode and the daily cap.
-- Python 3.11+, standard library only.
-
-## Status
-
-Early development. The treasury, `/engram:note`, `/engram:find`, session queueing and gating, background distilling in `auto` mode, and `/engram:review` work. Backfill and tidy are not built yet.
+- Commit only when asked.
+- A commit usually covers one finished feature or step, with its tests and docs; the developer decides the grouping.
+- Imperative subject under 72 characters. The body says what changed for the user and why.
