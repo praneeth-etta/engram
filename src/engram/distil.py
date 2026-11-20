@@ -43,10 +43,26 @@ def context_lines(project):
             + " ".join(str(c.get("in_short", "")).split())[:240] for c in mine]
 
 
-def inbox_has_session(session_id):
-    """True when a candidate in the inbox already came from this session (a distil that was cut off at the end)."""
+def inbox_covers_digest(session_id, digest_path):
+    """True when this digest already produced the candidates now in the inbox (a distil cut off at the end).
+
+    A candidate from the same session counts only if it is at least as new as the digest. A digest made
+    after the candidates was written is later work on a resumed session and must be distilled. Renaming a
+    digest keeps its modified time, so a claimed or restored digest compares as it did when it was made.
+    """
+    try:
+        made = os.path.getmtime(digest_path)
+    except OSError:
+        return False
     loaded, _ = cards.load_all(home.inbox_dir())
-    return any(session_id in ((c.get("source") or {}).get("sessions") or []) for _, c in loaded)
+    for path, c in loaded:
+        if session_id in ((c.get("source") or {}).get("sessions") or []):
+            try:
+                if os.path.getmtime(path) >= made:
+                    return True
+            except OSError:
+                pass
+    return False
 
 
 def build_task(digest_path, context):

@@ -240,7 +240,7 @@ class CrashRecoveryTest(Base):
         worker.run(self.data, TODAY)
         self.assertEqual(len(self.inbox()), 1)
         self.assertEqual(len(self.fake_calls()), 1)
-        self.digest("a")                         # the digest that survived the crash
+        self.digest("a", age=60)                 # the digest that survived the crash predates the cards
         self.assertEqual(worker.run(self.data, TODAY), 0)
         self.assertEqual(self.pending(), [])
         self.assertEqual(len(self.inbox()), 1)   # no duplicate candidate
@@ -248,6 +248,38 @@ class CrashRecoveryTest(Base):
         self.assertEqual(worker.load_state(self.data, TODAY)["count"], 1)  # and nothing spent
         with open(os.path.join(self.data, "worker.log.jsonl")) as f:
             self.assertIn("already in inbox", f.read())
+
+    def test_resumed_session_with_unreviewed_candidates_is_distilled_again(self):
+        # the session ended and was distilled, the candidates are still in the inbox; the developer resumes
+        # the same session, works more and closes it: that digest is newer than the cards and must not be skipped
+        self.digest("a")
+        worker.run(self.data, TODAY)
+        self.assertEqual(len(self.inbox()), 1)
+        past = time.time() - 60
+        for name in self.inbox():
+            os.utime(os.path.join(self.home, "inbox", name), (past, past))
+        self.digest("a")                         # new digest, made after the candidates were written
+        self.assertEqual(worker.run(self.data, TODAY), 1)
+        self.assertEqual(len(self.fake_calls()), 2)
+
+    def test_session_with_a_noted_card_is_still_distilled(self):
+        # /engram:note writes straight to cards/, never to the inbox, so it must not block distilling
+        from engram.store import cards, home
+        os.makedirs(home.cards_dir(), exist_ok=True)
+        cards.write(home.cards_dir(), cards.new_card(dict(CARD, status="accepted", project="demo",
+                                                           source={"sessions": ["a"]})))
+        self.digest("a")
+        self.assertEqual(worker.run(self.data, TODAY), 1)
+        self.assertEqual(len(self.inbox()), 1)
+
+    def test_resumed_session_after_review_is_distilled_again(self):
+        # accepted or discarded candidates are no longer in the inbox
+        self.digest("a")
+        worker.run(self.data, TODAY)
+        for name in self.inbox():
+            os.remove(os.path.join(self.home, "inbox", name))
+        self.digest("a")
+        self.assertEqual(worker.run(self.data, TODAY), 1)
 
     def test_other_sessions_are_still_distilled(self):
         self.digest("a")

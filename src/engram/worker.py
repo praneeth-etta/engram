@@ -191,7 +191,7 @@ def run(data_dir, today=None):
                 os.replace(digest, claimed)
             except FileNotFoundError:  # taken by /engram:review meanwhile
                 continue
-            if distil.inbox_has_session(sid):   # a crash after the cards were written: do not distil twice
+            if distil.inbox_covers_digest(sid, claimed):   # a stop after the cards were written: do not distil twice
                 os.remove(claimed)
                 _log(data_dir, {"session_id": sid, "skipped": "cards already in inbox"})
                 continue
