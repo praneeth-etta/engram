@@ -5,6 +5,7 @@ Only `user`, `assistant`, and `system` records are conversation; everything else
 `api-request-blob` records repeat message blocks, so they must be skipped.
 """
 import glob
+import hashlib
 import json
 import os
 import re
@@ -26,6 +27,18 @@ class Event:
     is_error: bool = False
     ts: str | None = None
     agent: str | None = None  # subagent id, None for the main session
+
+
+def events_sha(events):
+    """Fingerprint of what was said and done in a session, ignoring timestamps and tool-call ids.
+
+    Built from the parsed events, not the transcript file: Claude Code appends bookkeeping records
+    (cost-state, tools-used, ...) every time a session is opened and closed, so the file's bytes change
+    even when nothing was said. The same conversation always gives the same value.
+    """
+    rows = [[e.kind, e.text, e.name, e.input, e.is_error, e.agent] for e in events]
+    blob = json.dumps(rows, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
 
 
 def _records(path):

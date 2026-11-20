@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from engram import worker
+from engram import distil, worker
 from engram.store import home
 from engram.transcript import condense, gate, parse
 
@@ -85,7 +85,10 @@ def process_entry(entry, pending_dir, cfg):
     row.update(score=gate.score(sig), signals=sorted(sig))
     if not ok:
         return dict(row, result="dropped")
-    text = condense.condense(entry["session_id"], events, parse.meta(path), sig)
+    sha = parse.events_sha(events)
+    if distil.already_distilled(os.path.dirname(pending_dir), entry["session_id"], sha):
+        return dict(row, result="unchanged")   # reopened and closed, or resumed with nothing new said or done
+    text = condense.condense(entry["session_id"], events, parse.meta(path), sig, events_sha=sha)
     condense.write_digest(pending_dir, entry["session_id"], text)
     return dict(row, result="pending")
 
@@ -158,5 +161,6 @@ def on_session_start(data_dir, now=None, today=None):
     rows = [process_entry(e, pending_dir, cfg) for e in take_queue(data_dir, now)]
     _append_jsonl(os.path.join(data_dir, "gate.log.jsonl"), rows)
     prune_pending(pending_dir, now)
+    worker.recover_stale(data_dir, now)   # a crashed worker's claims go back to pending before we look for work
     maybe_start_worker(data_dir, cfg, today)
     return notice(data_dir, today, cfg)

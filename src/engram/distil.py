@@ -10,6 +10,7 @@ from engram.store import cards, home
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PROMPT = os.path.join(ROOT, "prompts", "distill.md")
 MAX_CARDS = 3
+CALL_TIMEOUT = 600
 
 # The task given to the distiller. /engram:review's SKILL.md gives its subagent the same words.
 TASK = """Read the instructions in `{prompt}` and follow them exactly.
@@ -40,6 +41,29 @@ def context_lines(project):
     mine = [c for _, c in loaded if c.get("project") == project and c.get("status") != "archived"]
     return [f"- {c.get('id')} | {c.get('kind')} | {c.get('title')} | "
             + " ".join(str(c.get("in_short", "")).split())[:240] for c in mine]
+
+
+def already_distilled(data_dir, session_id, events_sha):
+    """True when this session, with exactly this content, was distilled before.
+
+    distil.log.jsonl gets a row for every distil, including ones that produced no cards, and it survives
+    review, so this holds after the candidates were accepted or discarded. A session resumed with new
+    work has a different events_sha and is distilled again. A digest without a hash is never skipped.
+    """
+    if not events_sha:
+        return False
+    try:
+        with open(os.path.join(data_dir, "distil.log.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("session_id") == session_id and row.get("events_sha") == events_sha:
+                    return True
+    except OSError:
+        pass
+    return False
 
 
 def build_task(digest_path, context):
@@ -76,14 +100,18 @@ def add_candidates(data_dir, session_id, reply_text, digest_path=None):
         raise CandidateError(str(e)) from e
     os.makedirs(home.inbox_dir(), exist_ok=True)
     written = [cards.write(home.inbox_dir(), c) for c in built]
+    sha = digest_header(digest).get("events_sha") if os.path.isfile(digest) else None
+    # The log row goes in before the digest is removed: a stop in between leaves a digest whose hash is
+    # already logged, so the next worker drops it instead of distilling the session a second time.
+    with open(os.path.join(data_dir, "distil.log.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"session_id": session_id, "cards": len(built), "events_sha": sha,
+                            "t": time.time()}) + "\n")
     if os.path.isfile(digest):
         os.remove(digest)
-    with open(os.path.join(data_dir, "distil.log.jsonl"), "a", encoding="utf-8") as f:
-        f.write(json.dumps({"session_id": session_id, "cards": len(built), "t": time.time()}) + "\n")
     return written, max(0, len(items) - MAX_CARDS)
 
 
-def run_claude(task, model, cwd=None, timeout=600):
+def run_claude(task, model, cwd=None, timeout=CALL_TIMEOUT):
     """One headless distil call. Engram's own hooks are switched off for it with ENGRAM_DISTILLING=1.
 
     Returns {"reply", "cost_usd", "exit", "error"}; never raises for a failed call.

@@ -63,5 +63,78 @@ class ParseTest(unittest.TestCase):
             self.assertEqual(parse.parse_file(os.path.join(d, "missing.jsonl")), [])
 
 
+class EventsShaTest(unittest.TestCase):
+    """The fingerprint must ignore what Claude Code appends when a session is opened and closed.
+
+    Observed on 2.1.329: reopening a session and closing it without typing appends only bookkeeping records
+    (cost-state, tools-used, ...); resuming with a prompt appends the new conversation records too.
+    """
+
+    BOOKKEEPING = [
+        {"type": "system", "subtype": "turn_duration", "durationMs": 1000, "timestamp": "2026-11-20T07:20:00.128Z"},
+        {"type": "last-prompt", "lastPrompt": "hi"},
+        {"type": "ai-title", "aiTitle": "A title"},
+        {"type": "mode", "mode": "normal"},
+        {"type": "permission-mode", "permissionMode": "auto"},
+        {"type": "session-owner", "accountUuid": "x"},
+        {"type": "atis-latch", "atis": ""},
+        {"type": "cost-state", "totalCostUSD": 0.01, "totalDuration": 350270},
+        {"type": "tools-used", "tools": ["PowerShell"]},
+        {"type": "cost-state", "totalCostUSD": 0.01, "totalDuration": 356683},
+        {"type": "api-request-blob"},
+    ]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "s.jsonl")
+        with open(ERR, "rb") as src, open(self.path, "wb") as dst:
+            dst.write(src.read())
+
+    def sha(self):
+        return parse.events_sha(parse.parse_session(self.path))
+
+    def append(self, *records):
+        with open(self.path, "a", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+
+    def test_same_session_same_value(self):
+        self.assertEqual(self.sha(), self.sha())
+        self.assertRegex(self.sha(), r"^[0-9a-f]{64}$")
+
+    def test_open_and_close_without_a_word_does_not_change_it(self):
+        before = self.sha()
+        size = os.path.getsize(self.path)
+        self.append(*self.BOOKKEEPING)
+        self.assertGreater(os.path.getsize(self.path), size)   # the file did change
+        self.assertEqual(self.sha(), before)                   # the fingerprint did not
+
+    def test_new_prompt_changes_it(self):
+        before = self.sha()
+        self.append({"type": "user", "message": {"role": "user", "content": "one more thing"},
+                     "timestamp": "2026-11-20T08:00:00.000Z"})
+        self.assertNotEqual(self.sha(), before)
+
+    def test_new_assistant_text_changes_it(self):
+        before = self.sha()
+        self.append({"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]},
+                     "timestamp": "2026-11-20T08:00:00.000Z"})
+        self.assertNotEqual(self.sha(), before)
+
+    def test_timestamps_do_not_matter(self):
+        events = parse.parse_session(self.path)
+        before = parse.events_sha(events)
+        for e in events:
+            e.ts = "2030-01-01T00:00:00Z"
+        self.assertEqual(parse.events_sha(events), before)
+
+    def test_a_different_tool_result_changes_it(self):
+        events = parse.parse_session(self.path)
+        before = parse.events_sha(events)
+        next(e for e in events if e.kind == "tool_result").text += " (changed)"
+        self.assertNotEqual(parse.events_sha(events), before)
+
+
 if __name__ == "__main__":
     unittest.main()
