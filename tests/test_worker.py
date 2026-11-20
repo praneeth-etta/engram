@@ -149,6 +149,114 @@ class WorkerTest(Base):
         self.assertEqual(out.getvalue(), "no pending sessions\n")
 
 
+class CrashRecoveryTest(Base):
+    """Issue #1: what happens after the machine stops while a worker is running."""
+
+    def lock(self, **fields):
+        with open(os.path.join(self.data, worker.LOCK), "w") as f:
+            json.dump(fields, f)
+
+    def claim(self, sid):
+        p = self.digest(sid)
+        os.replace(p, p[:-3] + ".distilling")
+
+    def lock_exists(self):
+        return os.path.exists(os.path.join(self.data, worker.LOCK))
+
+    def test_lock_records_pid_and_deadline(self):
+        before = time.time()
+        deadline = worker.acquire(self.data)
+        with open(os.path.join(self.data, worker.LOCK)) as f:
+            lock = json.load(f)
+        self.assertEqual(lock["pid"], os.getpid())
+        self.assertGreaterEqual(lock["started_at"], before)
+        self.assertEqual(lock["deadline"], deadline)
+        self.assertAlmostEqual(deadline - lock["started_at"], worker.MAX_RUN_SECONDS)
+
+    def test_lone_claim_with_no_lock_is_restored_and_a_worker_starts(self):
+        self.claim("a")              # case 2: a claim, nothing else pending, no lock (worker died on an exception)
+        with mock.patch("subprocess.Popen") as popen:
+            pipeline.on_session_start(self.data, today=TODAY)
+            popen.assert_called_once()
+        self.assertEqual(self.pending(), ["a.md"])
+
+    def test_claim_behind_a_dead_pid_lock_is_restored(self):
+        self.claim("a")
+        self.lock(pid=999999999, started_at=time.time(), deadline=time.time() + 3600)
+        self.assertEqual(worker.recover_stale(self.data), 1)
+        self.assertEqual(self.pending(), ["a.md"])
+        self.assertFalse(self.lock_exists())
+
+    def test_expired_lock_is_stale_even_if_its_pid_is_alive(self):
+        # case 3: after a restart the saved PID can belong to an unrelated, running process
+        self.claim("a")
+        gone = time.time() - worker.MAX_RUN_SECONDS - worker.LOCK_GRACE - 10
+        self.lock(pid=os.getpid(), started_at=gone - worker.MAX_RUN_SECONDS, deadline=gone)
+        self.assertFalse(worker.is_running(self.data))
+        self.assertEqual(worker.recover_stale(self.data), 1)
+        self.assertFalse(self.lock_exists())
+
+    def test_live_worker_keeps_its_lock_and_its_claim(self):
+        self.claim("a")
+        self.lock(pid=os.getpid(), started_at=time.time(), deadline=time.time() + 3600)
+        self.assertTrue(worker.is_running(self.data))
+        self.assertEqual(worker.recover_stale(self.data), 0)
+        self.assertEqual(self.pending(), ["a.distilling"])
+        self.assertTrue(self.lock_exists())
+
+    def test_deadline_grace_covers_a_call_started_just_before_it(self):
+        just_past = time.time() - 5
+        self.lock(pid=os.getpid(), started_at=just_past - worker.MAX_RUN_SECONDS, deadline=just_past)
+        self.assertTrue(worker.is_running(self.data))
+
+    def test_expired_lock_is_taken_over_by_a_new_worker(self):
+        self.digest("a")
+        gone = time.time() - worker.MAX_RUN_SECONDS - worker.LOCK_GRACE - 10
+        self.lock(pid=os.getpid(), started_at=gone - worker.MAX_RUN_SECONDS, deadline=gone)
+        self.assertEqual(worker.run(self.data, TODAY), 1)
+
+    def test_garbled_lock_counts_as_stale(self):
+        self.claim("a")
+        with open(os.path.join(self.data, worker.LOCK), "w") as f:
+            f.write("{not json")
+        self.assertEqual(worker.recover_stale(self.data), 1)
+
+    def test_worker_starts_no_new_digest_past_its_deadline(self):
+        self.digest("a")
+        self.digest("b")
+        real, calls = time.time, []
+
+        def clock():                 # the first reading is the lock's start; after that the deadline has passed
+            calls.append(1)
+            return real() if len(calls) == 1 else real() + worker.MAX_RUN_SECONDS + 1
+        with mock.patch.object(worker.time, "time", clock):
+            self.assertEqual(worker.run(self.data, TODAY), 0)
+        self.assertEqual(self.pending(), ["a.md", "b.md"])
+        self.assertFalse(self.lock_exists())
+
+    def test_session_already_in_inbox_is_not_distilled_again(self):
+        # case 4: cards were written, then the machine stopped before the digest was removed
+        self.digest("a")
+        worker.run(self.data, TODAY)
+        self.assertEqual(len(self.inbox()), 1)
+        self.assertEqual(len(self.fake_calls()), 1)
+        self.digest("a")                         # the digest that survived the crash
+        self.assertEqual(worker.run(self.data, TODAY), 0)
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(len(self.inbox()), 1)   # no duplicate candidate
+        self.assertEqual(len(self.fake_calls()), 1)   # and no model call
+        self.assertEqual(worker.load_state(self.data, TODAY)["count"], 1)  # and nothing spent
+        with open(os.path.join(self.data, "worker.log.jsonl")) as f:
+            self.assertIn("already in inbox", f.read())
+
+    def test_other_sessions_are_still_distilled(self):
+        self.digest("a")
+        worker.run(self.data, TODAY)
+        self.digest("b")
+        self.assertEqual(worker.run(self.data, TODAY), 1)
+        self.assertEqual(len(self.inbox()), 2)
+
+
 class AutoModeNoticeTest(Base):
     def test_notice_skips_what_the_worker_will_handle(self):
         self.digest("a")

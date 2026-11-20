@@ -10,6 +10,7 @@ from engram.store import cards, home
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PROMPT = os.path.join(ROOT, "prompts", "distill.md")
 MAX_CARDS = 3
+CALL_TIMEOUT = 600
 
 # The task given to the distiller. /engram:review's SKILL.md gives its subagent the same words.
 TASK = """Read the instructions in `{prompt}` and follow them exactly.
@@ -40,6 +41,12 @@ def context_lines(project):
     mine = [c for _, c in loaded if c.get("project") == project and c.get("status") != "archived"]
     return [f"- {c.get('id')} | {c.get('kind')} | {c.get('title')} | "
             + " ".join(str(c.get("in_short", "")).split())[:240] for c in mine]
+
+
+def inbox_has_session(session_id):
+    """True when a candidate in the inbox already came from this session (a distil that was cut off at the end)."""
+    loaded, _ = cards.load_all(home.inbox_dir())
+    return any(session_id in ((c.get("source") or {}).get("sessions") or []) for _, c in loaded)
 
 
 def build_task(digest_path, context):
@@ -83,7 +90,7 @@ def add_candidates(data_dir, session_id, reply_text, digest_path=None):
     return written, max(0, len(items) - MAX_CARDS)
 
 
-def run_claude(task, model, cwd=None, timeout=600):
+def run_claude(task, model, cwd=None, timeout=CALL_TIMEOUT):
     """One headless distil call. Engram's own hooks are switched off for it with ENGRAM_DISTILLING=1.
 
     Returns {"reply", "cost_usd", "exit", "error"}; never raises for a failed call.

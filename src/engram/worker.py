@@ -22,6 +22,8 @@ from engram.store import home  # noqa: E402
 MAX_FAILURES = 3
 LOCK = "worker.lock"
 STATE = "worker.json"
+MAX_RUN_SECONDS = 3600     # a worker starts no new digest after this long
+LOCK_GRACE = distil.CALL_TIMEOUT + 60   # a call begun just before the deadline may still be running
 
 
 def _alive(pid):
@@ -34,37 +36,89 @@ def _alive(pid):
     return True
 
 
-def _lock_pid(data_dir):
+def _read_lock(data_dir):
+    """The lock as {"pid", "deadline"}. Older locks hold only a PID; a missing or broken one reads as pid 0."""
     try:
         with open(os.path.join(data_dir, LOCK), encoding="utf-8") as f:
-            return int(f.read().strip() or 0)
-    except (OSError, ValueError):
-        return 0
+            text = f.read().strip()
+    except OSError:
+        return {"pid": 0, "deadline": None}
+    try:
+        data = json.loads(text) if text else 0
+    except ValueError:
+        data = 0
+    if isinstance(data, dict):
+        deadline = data.get("deadline")
+        return {"pid": int(data.get("pid") or 0),
+                "deadline": deadline if isinstance(deadline, (int, float)) else None}
+    return {"pid": data if isinstance(data, int) else 0, "deadline": None}
+
+
+def lock_valid(data_dir, now=None):
+    """True when a live worker holds the lock.
+
+    A lock past its deadline (plus grace) is stale whatever its PID says: after a restart the PID may belong
+    to an unrelated process, and a worker never runs this long on purpose.
+    """
+    lock = _read_lock(data_dir)
+    if not lock["pid"]:
+        return False
+    if lock["deadline"] is not None and (now or time.time()) > lock["deadline"] + LOCK_GRACE:
+        return False
+    return _alive(lock["pid"])
 
 
 def is_running(data_dir):
-    pid = _lock_pid(data_dir)
-    return bool(pid) and _alive(pid)
+    return lock_valid(data_dir)
 
 
-def acquire(data_dir):
-    """Take the lock, replacing one left by a dead worker. Returns True on success."""
+def acquire(data_dir, now=None):
+    """Take the lock, replacing a stale one. Returns the worker's deadline, or None if a live worker holds it."""
     path = os.path.join(data_dir, LOCK)
+    now = now or time.time()
     for _ in range(2):
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
-            if is_running(data_dir):
-                return False
+            if lock_valid(data_dir, now):
+                return None
             try:
                 os.remove(path)
             except FileNotFoundError:
                 pass
             continue
+        deadline = now + MAX_RUN_SECONDS
         with os.fdopen(fd, "w") as f:
-            f.write(str(os.getpid()))
-        return True
-    return False
+            json.dump({"pid": os.getpid(), "started_at": now, "deadline": deadline}, f)
+        return deadline
+    return None
+
+
+def restore_claims(data_dir):
+    """Rename digests claimed by a worker that is gone (*.distilling) back to *.md. Returns how many."""
+    n = 0
+    for left in glob.glob(os.path.join(data_dir, "pending", "*.distilling")):
+        try:
+            os.replace(left, left[: -len(".distilling")] + ".md")
+            n += 1
+        except FileNotFoundError:
+            pass
+    return n
+
+
+def recover_stale(data_dir, now=None):
+    """After a crash: with no valid lock, drop the leftover lock and return claimed digests to pending.
+
+    Does nothing while a live worker holds the lock, so it never takes a digest from a running worker.
+    Never kills a process. Returns the number of digests restored.
+    """
+    if lock_valid(data_dir, now):
+        return 0
+    try:
+        os.remove(os.path.join(data_dir, LOCK))
+    except FileNotFoundError:
+        pass
+    return restore_claims(data_dir)
 
 
 def load_state(data_dir, today):
@@ -114,18 +168,18 @@ def _log(data_dir, row):
 def run(data_dir, today=None):
     """Distil until the cap or the pending list runs out. Returns the number of calls made."""
     today = today or _dt.date.today().isoformat()
-    if not acquire(data_dir):
+    deadline = acquire(data_dir)
+    if deadline is None:
         return 0
     calls, tried = 0, set()   # one attempt per digest per run: a failure is retried on a later run
     try:
-        for left in glob.glob(os.path.join(data_dir, "pending", "*.distilling")):  # from a crashed worker
-            os.replace(left, left[: -len(".distilling")] + ".md")
+        restore_claims(data_dir)   # from a crashed worker; safe, we hold the lock
         cfg = home.load_config()
         if cfg["mode"] != "auto":
             return 0
         while True:
             st = load_state(data_dir, today)
-            if st["count"] >= cfg["daily_cap"]:
+            if st["count"] >= cfg["daily_cap"] or time.time() > deadline:
                 break
             digest = _next_digest(data_dir, st["failures"], tried)
             if not digest:
@@ -136,6 +190,10 @@ def run(data_dir, today=None):
             try:
                 os.replace(digest, claimed)
             except FileNotFoundError:  # taken by /engram:review meanwhile
+                continue
+            if distil.inbox_has_session(sid):   # a crash after the cards were written: do not distil twice
+                os.remove(claimed)
+                _log(data_dir, {"session_id": sid, "skipped": "cards already in inbox"})
                 continue
             st["count"] += 1          # counted before the call: spend is bounded even if we crash
             save_state(data_dir, st)

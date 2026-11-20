@@ -158,5 +158,6 @@ def on_session_start(data_dir, now=None, today=None):
     rows = [process_entry(e, pending_dir, cfg) for e in take_queue(data_dir, now)]
     _append_jsonl(os.path.join(data_dir, "gate.log.jsonl"), rows)
     prune_pending(pending_dir, now)
+    worker.recover_stale(data_dir, now)   # a crashed worker's claims go back to pending before we look for work
     maybe_start_worker(data_dir, cfg, today)
     return notice(data_dir, today, cfg)
