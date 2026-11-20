@@ -39,10 +39,11 @@ class Base(unittest.TestCase):
         with open(os.path.join(self.home, "config.toml"), "w") as f:
             f.write(text)
 
-    def digest(self, sid, age=0):
+    def digest(self, sid, age=0, sha=None):
         p = os.path.join(self.data, "pending", f"{sid}.md")
         with open(p, "w") as f:
-            f.write(f"# Session digest {sid}\nproject: demo\ncwd: /work/demo\n\nUSER: hi\n")
+            sha_line = f"events_sha: {sha}\n" if sha else ""
+            f.write(f"# Session digest {sid}\nproject: demo\ncwd: /work/demo\n{sha_line}\nUSER: hi\n")
         t = time.time() - age
         os.utime(p, (t, t))
         return p
@@ -234,52 +235,70 @@ class CrashRecoveryTest(Base):
         self.assertEqual(self.pending(), ["a.md", "b.md"])
         self.assertFalse(self.lock_exists())
 
-    def test_session_already_in_inbox_is_not_distilled_again(self):
+    def test_unchanged_session_is_not_distilled_again(self):
         # case 4: cards were written, then the machine stopped before the digest was removed
-        self.digest("a")
+        self.digest("a", sha="h1")
         worker.run(self.data, TODAY)
         self.assertEqual(len(self.inbox()), 1)
         self.assertEqual(len(self.fake_calls()), 1)
-        self.digest("a", age=60)                 # the digest that survived the crash predates the cards
+        self.digest("a", sha="h1")               # the digest that survived the stop: same content
         self.assertEqual(worker.run(self.data, TODAY), 0)
         self.assertEqual(self.pending(), [])
         self.assertEqual(len(self.inbox()), 1)   # no duplicate candidate
         self.assertEqual(len(self.fake_calls()), 1)   # and no model call
         self.assertEqual(worker.load_state(self.data, TODAY)["count"], 1)  # and nothing spent
         with open(os.path.join(self.data, "worker.log.jsonl")) as f:
-            self.assertIn("already in inbox", f.read())
+            self.assertIn("content unchanged", f.read())
 
-    def test_resumed_session_with_unreviewed_candidates_is_distilled_again(self):
-        # the session ended and was distilled, the candidates are still in the inbox; the developer resumes
-        # the same session, works more and closes it: that digest is newer than the cards and must not be skipped
-        self.digest("a")
+    def test_distil_log_records_the_hash_before_the_digest_is_removed(self):
+        self.digest("a", sha="h1")
         worker.run(self.data, TODAY)
-        self.assertEqual(len(self.inbox()), 1)
-        past = time.time() - 60
-        for name in self.inbox():
-            os.utime(os.path.join(self.home, "inbox", name), (past, past))
-        self.digest("a")                         # new digest, made after the candidates were written
+        with open(os.path.join(self.data, "distil.log.jsonl")) as f:
+            row = json.loads(f.readline())
+        self.assertEqual((row["session_id"], row["events_sha"], row["cards"]), ("a", "h1", 1))
+
+    def test_resumed_session_with_new_content_is_distilled_again(self):
+        # the session was distilled, its candidates are still unreviewed, and it was resumed and worked on
+        self.digest("a", sha="h1")
+        worker.run(self.data, TODAY)
+        self.digest("a", sha="h2")               # same session id, different content
         self.assertEqual(worker.run(self.data, TODAY), 1)
         self.assertEqual(len(self.fake_calls()), 2)
 
+    def test_unchanged_session_stays_skipped_after_review(self):
+        # accepted or discarded candidates leave the inbox, but the log remembers what was distilled
+        self.digest("a", sha="h1")
+        worker.run(self.data, TODAY)
+        for name in self.inbox():
+            os.remove(os.path.join(self.home, "inbox", name))
+        self.digest("a", sha="h1")
+        self.assertEqual(worker.run(self.data, TODAY), 0)
+        self.assertEqual(len(self.fake_calls()), 1)
+
+    def test_session_that_gave_no_cards_is_not_paid_for_twice(self):
+        os.environ["FAKE_CLAUDE_REPLY"] = '{"cards": []}'
+        self.digest("a", sha="h1")
+        worker.run(self.data, TODAY)
+        self.digest("a", sha="h1")
+        self.assertEqual(worker.run(self.data, TODAY), 0)
+        self.assertEqual(len(self.fake_calls()), 1)
+
+    def test_digest_without_a_hash_is_always_distilled(self):
+        # digests written before the hash existed carry none, and are never skipped
+        self.digest("a")
+        worker.run(self.data, TODAY)
+        self.digest("a")
+        self.assertEqual(worker.run(self.data, TODAY), 1)
+
     def test_session_with_a_noted_card_is_still_distilled(self):
-        # /engram:note writes straight to cards/, never to the inbox, so it must not block distilling
+        # /engram:note writes straight to cards/ and never to the distil log, so it must not block distilling
         from engram.store import cards, home
         os.makedirs(home.cards_dir(), exist_ok=True)
         cards.write(home.cards_dir(), cards.new_card(dict(CARD, status="accepted", project="demo",
                                                            source={"sessions": ["a"]})))
-        self.digest("a")
+        self.digest("a", sha="h1")
         self.assertEqual(worker.run(self.data, TODAY), 1)
         self.assertEqual(len(self.inbox()), 1)
-
-    def test_resumed_session_after_review_is_distilled_again(self):
-        # accepted or discarded candidates are no longer in the inbox
-        self.digest("a")
-        worker.run(self.data, TODAY)
-        for name in self.inbox():
-            os.remove(os.path.join(self.home, "inbox", name))
-        self.digest("a")
-        self.assertEqual(worker.run(self.data, TODAY), 1)
 
     def test_other_sessions_are_still_distilled(self):
         self.digest("a")
@@ -329,6 +348,65 @@ class HookStartsDetachedWorkerTest(Base):
             time.sleep(0.1)
         self.assertEqual(len(self.inbox()), 1)
         self.assertEqual(self.fake_calls()[0]["distilling"], "1")
+
+
+class UnchangedSessionAtTheGateTest(Base):
+    """A session that was distilled and comes back with nothing new said or done is dropped at the gate."""
+
+    SID = "d9243d7c-1726-4da8-acae-f62e59181d93"
+
+    def setUp(self):
+        super().setUp()
+        import shutil
+        shutil.copytree(os.path.join(FIX, "error_recovery"), os.path.join(self.tmp.name, "proj"))
+        self.transcript = os.path.join(self.tmp.name, "proj", self.SID + ".jsonl")
+
+    def start(self):
+        with open(os.path.join(self.data, "queue.jsonl"), "a") as f:
+            f.write(json.dumps({"session_id": self.SID, "cwd": "/work/m0", "transcript_path": self.transcript}) + "\n")
+        with mock.patch("subprocess.Popen"):   # the worker is run by hand below
+            pipeline.on_session_start(self.data, today=TODAY)
+
+    def append(self, *records):
+        with open(self.transcript, "a", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+
+    def last_gate_result(self):
+        with open(os.path.join(self.data, "gate.log.jsonl")) as f:
+            return json.loads(f.readlines()[-1])["result"]
+
+    def test_digest_carries_the_hash_of_the_events(self):
+        from engram import distil
+        from engram.transcript import parse
+        self.start()
+        header = distil.digest_header(os.path.join(self.data, "pending", self.SID + ".md"))
+        self.assertEqual(header["events_sha"], parse.events_sha(parse.parse_session(self.transcript)))
+
+    def test_open_and_close_without_a_word_is_dropped(self):
+        self.start()
+        self.assertEqual(worker.run(self.data, TODAY), 1)
+        self.assertEqual(self.pending(), [])
+        self.append({"type": "cost-state", "totalCostUSD": 0.01}, {"type": "tools-used", "tools": ["Bash"]},
+                    {"type": "cost-state", "totalCostUSD": 0.01})   # what reopening and closing writes
+        self.start()
+        self.assertEqual(self.last_gate_result(), "unchanged")
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(worker.run(self.data, TODAY), 0)
+        self.assertEqual(len(self.fake_calls()), 1)
+        self.assertEqual(len(self.inbox()), 1)
+
+    def test_resumed_with_new_work_is_distilled_again(self):
+        self.start()
+        worker.run(self.data, TODAY)
+        self.append({"type": "user", "message": {"role": "user", "content": "now also handle the empty case"},
+                     "timestamp": "2026-11-20T08:00:00.000Z"},
+                    {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]},
+                     "timestamp": "2026-11-20T08:00:05.000Z"})
+        self.start()
+        self.assertEqual(self.last_gate_result(), "pending")
+        self.assertEqual(worker.run(self.data, TODAY), 1)
+        self.assertEqual(len(self.fake_calls()), 2)
 
 
 class GoldenRunnerWithFakeTest(Base):

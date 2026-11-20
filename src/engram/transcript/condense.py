@@ -57,7 +57,7 @@ def _lines(events):
                 yield f"{pre}RESULT: {_cut(e.text, LIMITS['result'])}"
 
 
-def condense(session_id, events, meta, signals):
+def condense(session_id, events, meta, signals, events_sha=None):
     cwd = meta.get("cwd") or ""
     head = [
         f"# Session digest {session_id}",
@@ -66,8 +66,10 @@ def condense(session_id, events, meta, signals):
         f"branch: {meta.get('git_branch') or '-'}",
         f"time: {meta.get('started') or '?'} to {meta.get('ended') or '?'}",
         "signals: " + ("; ".join(f"{k} ({', '.join(v)[:200]})" for k, v in signals.items()) or "none"),
-        "",
     ]
+    if events_sha:
+        head.append(f"events_sha: {events_sha}")
+    head.append("")
     body = list(_lines(events))
     size = sum(len(x) + 1 for x in body)
     if size > MAX_CHARS:

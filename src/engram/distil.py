@@ -43,25 +43,26 @@ def context_lines(project):
             + " ".join(str(c.get("in_short", "")).split())[:240] for c in mine]
 
 
-def inbox_covers_digest(session_id, digest_path):
-    """True when this digest already produced the candidates now in the inbox (a distil cut off at the end).
+def already_distilled(data_dir, session_id, events_sha):
+    """True when this session, with exactly this content, was distilled before.
 
-    A candidate from the same session counts only if it is at least as new as the digest. A digest made
-    after the candidates was written is later work on a resumed session and must be distilled. Renaming a
-    digest keeps its modified time, so a claimed or restored digest compares as it did when it was made.
+    distil.log.jsonl gets a row for every distil, including ones that produced no cards, and it survives
+    review, so this holds after the candidates were accepted or discarded. A session resumed with new
+    work has a different events_sha and is distilled again. A digest without a hash is never skipped.
     """
-    try:
-        made = os.path.getmtime(digest_path)
-    except OSError:
+    if not events_sha:
         return False
-    loaded, _ = cards.load_all(home.inbox_dir())
-    for path, c in loaded:
-        if session_id in ((c.get("source") or {}).get("sessions") or []):
-            try:
-                if os.path.getmtime(path) >= made:
+    try:
+        with open(os.path.join(data_dir, "distil.log.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and row.get("session_id") == session_id and row.get("events_sha") == events_sha:
                     return True
-            except OSError:
-                pass
+    except OSError:
+        pass
     return False
 
 
@@ -99,10 +100,14 @@ def add_candidates(data_dir, session_id, reply_text, digest_path=None):
         raise CandidateError(str(e)) from e
     os.makedirs(home.inbox_dir(), exist_ok=True)
     written = [cards.write(home.inbox_dir(), c) for c in built]
+    sha = digest_header(digest).get("events_sha") if os.path.isfile(digest) else None
+    # The log row goes in before the digest is removed: a stop in between leaves a digest whose hash is
+    # already logged, so the next worker drops it instead of distilling the session a second time.
+    with open(os.path.join(data_dir, "distil.log.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"session_id": session_id, "cards": len(built), "events_sha": sha,
+                            "t": time.time()}) + "\n")
     if os.path.isfile(digest):
         os.remove(digest)
-    with open(os.path.join(data_dir, "distil.log.jsonl"), "a", encoding="utf-8") as f:
-        f.write(json.dumps({"session_id": session_id, "cards": len(built), "t": time.time()}) + "\n")
     return written, max(0, len(items) - MAX_CARDS)
 
 

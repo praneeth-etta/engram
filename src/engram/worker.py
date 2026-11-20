@@ -191,9 +191,9 @@ def run(data_dir, today=None):
                 os.replace(digest, claimed)
             except FileNotFoundError:  # taken by /engram:review meanwhile
                 continue
-            if distil.inbox_covers_digest(sid, claimed):   # a stop after the cards were written: do not distil twice
-                os.remove(claimed)
-                _log(data_dir, {"session_id": sid, "skipped": "cards already in inbox"})
+            if distil.already_distilled(data_dir, sid, distil.digest_header(claimed).get("events_sha")):
+                os.remove(claimed)      # same session, same content: a stop before the digest was removed
+                _log(data_dir, {"session_id": sid, "skipped": "already distilled, content unchanged"})
                 continue
             st["count"] += 1          # counted before the call: spend is bounded even if we crash
             save_state(data_dir, st)
