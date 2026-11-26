@@ -107,10 +107,12 @@ def notice(data_dir, today, cfg):
     """The once-a-day line for the user, or None.
 
     In auto mode, pending sessions the worker will handle are not mentioned; only candidates, and sessions
-    left over when the daily cap is used up or the worker gave up on them.
+    left over when the daily cap is used up, the worker gave up on them, or it paused at the weekly usage limit
+    (the worker records that pause; a hook cannot ask for the usage itself).
     """
     pending_dir = os.path.join(data_dir, "pending")
-    if cfg["mode"] == "auto" and worker.remaining(data_dir, cfg, today) > 0:
+    pause = worker.paused(data_dir, cfg, today) if cfg["mode"] == "auto" else None
+    if cfg["mode"] == "auto" and worker.remaining(data_dir, cfg, today) > 0 and not pause:
         pending = len(worker.given_up(data_dir, today))
     else:
         pending = _count_md(pending_dir)
@@ -134,7 +136,12 @@ def notice(data_dir, today, cfg):
         parts.append(f"{pending} session{'s' if pending != 1 else ''} ready to distil")
     if inbox:
         parts.append(f"{inbox} candidate card{'s' if inbox != 1 else ''} waiting")
-    return "engram: " + ", ".join(parts) + ". Run /engram:review."
+    line = "engram: " + ", ".join(parts) + ". Run /engram:review."
+    if pause and pending:
+        why = (f"weekly usage is at {pause['percent']}%, limit {pause['limit']}%" if pause.get("percent") is not None
+               else "weekly usage could not be read")
+        line += f" Background distilling is paused ({why}); raise weekly_limit_percent in config.toml to resume."
+    return line
 
 
 def maybe_start_worker(data_dir, cfg, today):

@@ -55,7 +55,7 @@ Kinds: `flow` (how something was put together), `gotcha` (something broke for a 
 session ends        → queued                                   (hook, no model call)
 next session starts → plain code scores each queued session;   (no model call)
                       the few with signal are condensed into a digest
-background worker   → a model call turns each digest into 0–3 candidate cards (auto mode, daily cap)
+background worker   → a model call turns each digest into 0–3 candidate cards (auto mode, daily cap, weekly usage limit)
 /engram:review      → you accept, edit, or discard each candidate
 ```
 
@@ -116,6 +116,7 @@ The first session creates `~/.engram/` and does nothing else. Past sessions are 
 ```toml
 mode = "auto"      # auto: distil in the background; manual: only in /engram:review
 daily_cap = 5      # at most this many distil calls a day (auto mode)
+weekly_limit_percent = 70   # auto mode stops once this % of your weekly usage is used; 100 turns it off
 model = "sonnet"   # model used for distilling
 ignore = []        # project names or path globs never to distil, e.g. ["client-*", "~/work/secret/**"]
 ```
