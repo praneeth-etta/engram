@@ -74,7 +74,8 @@ class WorkerTest(Base):
         for c in calls:
             self.assertEqual(c["distilling"], "1")
             self.assertEqual(c["cwd"], self.data)
-            self.assertEqual(c["argv"][:6], ["-p", "--model", "haiku", "--allowedTools", "Read", "--output-format"])
+            self.assertEqual(c["argv"][:5], ["-p", "--model", "haiku", "--allowedTools", "Read"])
+            self.assertIn("--output-format", c["argv"])
         self.assertIn("old.distilling", calls[0]["argv"][-1])  # oldest first, and claimed while running
         self.assertIn("prompts/distill.md", calls[0]["argv"][-1])
         self.assertEqual(worker.load_state(self.data, TODAY)["count"], 2)
@@ -117,6 +118,16 @@ class WorkerTest(Base):
             self.assertIn("bad reply", json.loads(f.readline())["error"])
 
     def test_missing_claude(self):
+        # The usage check runs first, so without claude the worker pauses ("unreadable") before any call.
+        os.environ["PATH"] = "/nonexistent"
+        self.digest("a")
+        worker.run(self.data, TODAY)
+        self.assertEqual(self.pending(), ["a.md"])
+        with open(os.path.join(self.data, "worker.log.jsonl")) as f:
+            self.assertIn("unreadable", f.read())
+
+    def test_missing_claude_with_the_usage_check_off(self):
+        self.config('mode = "auto"\nweekly_limit_percent = 100\n')
         os.environ["PATH"] = "/nonexistent"
         self.digest("a")
         worker.run(self.data, TODAY)
@@ -148,6 +159,63 @@ class WorkerTest(Base):
         out = io.StringIO()
         cli.main(["--data", self.data, "pending"], io.StringIO(), out)
         self.assertEqual(out.getvalue(), "no pending sessions\n")
+
+
+class WeeklyLimitTest(Base):
+    def usage(self, week):
+        os.environ["FAKE_CLAUDE_USAGE"] = f"Current session: 1% used\nCurrent week (all models): {week}% used"
+
+    def state(self):
+        return worker.load_state(self.data, TODAY)
+
+    def test_stops_at_the_limit_and_leaves_the_digest(self):
+        self.usage(70)
+        self.digest("a")
+        self.assertEqual(worker.run(self.data, TODAY), 0)
+        self.assertEqual(self.pending(), ["a.md"])
+        self.assertEqual(self.fake_calls(), [])
+        self.assertEqual(self.state()["count"], 0)
+        paused = worker.paused(self.data, home_cfg(), TODAY)
+        self.assertEqual((paused["percent"], paused["limit"]), (70, 70))
+        self.assertFalse(os.path.exists(os.path.join(self.data, "errors.log")))
+
+    def test_runs_below_the_limit_and_clears_an_old_pause(self):
+        self.usage(70)
+        self.digest("a")
+        worker.run(self.data, TODAY)
+        self.usage(69)
+        self.assertEqual(worker.run(self.data, TODAY), 1)
+        self.assertEqual(self.pending(), [])
+        self.assertIsNone(worker.paused(self.data, home_cfg(), TODAY))
+
+    def test_unreadable_usage_stops_and_logs(self):
+        os.environ["FAKE_CLAUDE_USAGE"] = "something else entirely"
+        self.digest("a")
+        self.assertEqual(worker.run(self.data, TODAY), 0)
+        self.assertEqual(self.pending(), ["a.md"])
+        self.assertIsNone(worker.paused(self.data, home_cfg(), TODAY)["percent"])
+        with open(os.path.join(self.data, "errors.log")) as f:
+            self.assertIn("could not read the weekly usage", f.read())
+
+    def test_limit_100_skips_the_check(self):
+        self.config('mode = "auto"\nweekly_limit_percent = 100\n')
+        os.environ["FAKE_CLAUDE_USAGE"] = "Current week (all models): 99% used"
+        self.digest("a")
+        self.assertEqual(worker.run(self.data, TODAY), 1)
+
+    def test_a_pause_ends_when_the_limit_setting_changes(self):
+        self.usage(80)
+        self.digest("a")
+        worker.run(self.data, TODAY)
+        self.assertIsNotNone(worker.paused(self.data, home_cfg(), TODAY))
+        self.config('mode = "auto"\nweekly_limit_percent = 90\n')
+        self.assertIsNone(worker.paused(self.data, home_cfg(), TODAY))
+        self.assertEqual(worker.run(self.data, TODAY), 1)
+
+
+def home_cfg():
+    from engram.store import home
+    return home.load_config()
 
 
 class CrashRecoveryTest(Base):
@@ -316,6 +384,32 @@ class AutoModeNoticeTest(Base):
         self.config('mode = "auto"\ndaily_cap = 0\n')  # cap used up: tell the user
         self.assertEqual(pipeline.on_session_start(self.data, today="2026-11-15"),
                          "engram: 1 session ready to distil. Run /engram:review.")
+
+    def test_notice_says_when_the_worker_paused_at_the_usage_limit(self):
+        os.environ["FAKE_CLAUDE_USAGE"] = "Current week (all models): 72% used"
+        self.digest("a")
+        worker.run(self.data, TODAY)             # pauses and records why
+        with mock.patch.object(pipeline, "maybe_start_worker"):
+            line = pipeline.on_session_start(self.data, today=TODAY)
+        self.assertEqual(line, "engram: 1 session ready to distil. Run /engram:review. Background distilling is "
+                               "paused (weekly usage is at 72%, limit 70%); raise weekly_limit_percent in "
+                               "config.toml to resume.")
+
+    def test_notice_says_when_usage_could_not_be_read(self):
+        os.environ["FAKE_CLAUDE_USAGE"] = "garbled"
+        self.digest("a")
+        worker.run(self.data, TODAY)
+        with mock.patch.object(pipeline, "maybe_start_worker"):
+            line = pipeline.on_session_start(self.data, today=TODAY)
+        self.assertIn("paused (weekly usage could not be read)", line)
+
+    def test_no_pause_text_after_the_limit_changes_or_with_nothing_pending(self):
+        os.environ["FAKE_CLAUDE_USAGE"] = "Current week (all models): 72% used"
+        self.digest("a")
+        worker.run(self.data, TODAY)
+        self.config('mode = "auto"\nweekly_limit_percent = 90\n')
+        with mock.patch.object(pipeline, "maybe_start_worker"):
+            self.assertIsNone(pipeline.on_session_start(self.data, today=TODAY))  # the worker will handle it now
 
     def test_no_worker_without_work_or_cap(self):
         with mock.patch("subprocess.Popen") as popen:

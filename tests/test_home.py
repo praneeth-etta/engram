@@ -46,6 +46,15 @@ class HomeTest(unittest.TestCase):
         self.write_cfg("not toml [")
         self.assertEqual(home.load_config(), home.DEFAULTS)
 
+    def test_weekly_limit_percent(self):
+        os.makedirs(self.root)
+        self.assertEqual(home.load_config()["weekly_limit_percent"], 70)
+        self.write_cfg("weekly_limit_percent = 90\n")
+        self.assertEqual(home.load_config()["weekly_limit_percent"], 90)
+        for bad in ("101", "-1", '"70"', "70.5", "true"):
+            self.write_cfg(f"weekly_limit_percent = {bad}\n")
+            self.assertEqual(home.load_config()["weekly_limit_percent"], 70, bad)
+
     def test_missing_config(self):
         self.assertEqual(home.load_config(), home.DEFAULTS)
 

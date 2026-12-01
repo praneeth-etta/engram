@@ -1,7 +1,8 @@
 """Background distiller for auto mode (HANDOFF.md section 6, "Where the model runs").
 
 The SessionStart hook starts it detached; it outlives the hook and the session. One worker at a time
-(worker.lock). It distils pending digests oldest first, at most daily_cap calls a day, counting every
+(worker.lock). It distils pending digests oldest first, at most daily_cap calls a day, and only while the
+weekly plan usage is under weekly_limit_percent (checked before each call), counting every
 call it starts, and claims each digest (pending/<id>.distilling) so /engram:review never sees it twice.
 
     python3 worker.py <data_dir>
@@ -160,6 +161,41 @@ def _next_digest(data_dir, failures, tried):
     return None
 
 
+def paused(data_dir, cfg, today):
+    """The usage pause the worker last recorded, or None.
+
+    The pause belongs to one limit setting: once the user changes weekly_limit_percent it no longer applies.
+    """
+    p = load_state(data_dir, today).get("paused")
+    return p if isinstance(p, dict) and p.get("limit") == cfg["weekly_limit_percent"] else None
+
+
+def _error(data_dir, text):
+    with open(os.path.join(data_dir, "errors.log"), "a", encoding="utf-8") as f:
+        f.write(f"--- {time.strftime('%Y-%m-%dT%H:%M:%S')} worker\n{text}\n")
+
+
+def over_usage_limit(data_dir, cfg, st):
+    """Check the weekly usage before a call. Returns True, with the pause saved in st, when the worker must stop.
+
+    A limit of 100 turns the check off. When the percentage cannot be read the worker stops as well: the
+    limit exists so that usage is not spent by accident.
+    """
+    limit = cfg["weekly_limit_percent"]
+    if limit >= 100:
+        return False
+    percent = distil.weekly_usage_percent()
+    if percent is not None and percent < limit:
+        st.pop("paused", None)
+        return False
+    st["paused"] = {"percent": percent, "limit": limit, "t": time.time()}
+    save_state(data_dir, st)
+    if percent is None:
+        _error(data_dir, "could not read the weekly usage from `claude -p /usage`; background distilling paused")
+    _log(data_dir, {"paused": "weekly usage unreadable" if percent is None else f"weekly usage {percent}% >= {limit}%"})
+    return True
+
+
 def _log(data_dir, row):
     with open(os.path.join(data_dir, "worker.log.jsonl"), "a", encoding="utf-8") as f:
         f.write(json.dumps(dict(row, t=time.time())) + "\n")
@@ -183,6 +219,8 @@ def run(data_dir, today=None):
                 break
             digest = _next_digest(data_dir, st["failures"], tried)
             if not digest:
+                break
+            if over_usage_limit(data_dir, cfg, st):
                 break
             sid = os.path.basename(digest)[:-3]
             tried.add(sid)

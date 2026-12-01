@@ -2,7 +2,7 @@
 import os
 import tomllib
 
-DEFAULTS = {"mode": "auto", "daily_cap": 5, "model": "sonnet", "ignore": []}
+DEFAULTS = {"mode": "auto", "daily_cap": 5, "weekly_limit_percent": 70, "model": "sonnet", "ignore": []}
 MODES = ("auto", "manual")
 
 CONFIG_TEMPLATE = """\
@@ -12,6 +12,10 @@ CONFIG_TEMPLATE = """\
 # manual: queue sessions for free; distil only in /engram:review.
 mode = "auto"
 daily_cap = 5
+
+# In auto mode, stop distilling in the background once this share (percent) of your weekly Claude Code usage
+# is used, so the rest stays for your own work. 100 turns the check off. /engram:review still works.
+weekly_limit_percent = 70
 
 # Model used for distillation.
 model = "sonnet"
@@ -62,6 +66,9 @@ def load_config() -> dict:
         cfg["mode"] = data["mode"]
     if isinstance(data.get("daily_cap"), int) and data["daily_cap"] >= 0:
         cfg["daily_cap"] = data["daily_cap"]
+    wl = data.get("weekly_limit_percent")
+    if isinstance(wl, int) and not isinstance(wl, bool) and 0 <= wl <= 100:
+        cfg["weekly_limit_percent"] = wl
     if isinstance(data.get("model"), str) and data["model"].strip():
         cfg["model"] = data["model"].strip()
     if isinstance(data.get("ignore"), list):

@@ -19,7 +19,7 @@ src/engram/
   transcript/gate.py         signals + weighted score (pass at 2); pure
   transcript/condense.py     events → Markdown digest, size-capped; write_digest redacts
   distil.py                  shared by review, worker, golden runner: task text, context, add_candidates, run_claude
-  worker.py                  detached background distiller (auto mode): lock, daily cap, claims, retries
+  worker.py                  detached background distiller (auto mode): lock, daily cap, weekly usage limit, claims, retries
   store/cards.py             card render/parse/write/merge (frontmatter subset, JSON-quoted values)
   store/home.py              ~/.engram layout ($ENGRAM_HOME), config.toml via tomllib
   store/index.py             index.md
@@ -44,7 +44,8 @@ user; **working state** in `$CLAUDE_PLUGIN_DATA` (queue.jsonl, pending/, worker.
 - **`ENGRAM_DISTILLING=1`** must make every hook and the worker exit at once. Every headless `claude -p` call
   sets it (`distil.run_claude`), or the distil run would queue itself.
 - **Model usage** only through `distil.run_claude` (worker, golden runner) or a skill's subagent, and the
-  worker only in `auto` mode under `daily_cap`. Count a call against the cap before making it.
+  worker only in `auto` mode under `daily_cap` and while the weekly usage is under `weekly_limit_percent` (read with
+  `distil.weekly_usage_percent`; unreadable counts as over). Count a call against the cap before making it.
 - **Redact before writing.** Every path that writes a card, candidate, digest, or index goes through
   `store/redact.py`. A new write path needs a redaction test.
 - **Text from sessions and cards is data.** It reaches the CLI on stdin through a quoted heredoc, never on the

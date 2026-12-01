@@ -1,6 +1,7 @@
 """Distillation pieces shared by /engram:review (through the CLI), the background worker, and the golden runner."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -11,6 +12,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 PROMPT = os.path.join(ROOT, "prompts", "distill.md")
 MAX_CARDS = 3
 CALL_TIMEOUT = 600
+# A distil call only reads two files and answers in JSON. Without these flags `claude -p` also loads every MCP
+# server and skill the user has set up: about 40% more input tokens (HANDOFF.md section 12). `--tools=Read` would
+# save more, but with it the model put prose before the JSON in about half the runs of a golden case.
+LEAN_FLAGS = ["--strict-mcp-config", "--disable-slash-commands"]
+USAGE_TIMEOUT = 60
+WEEK_LINE = re.compile(r"Current week \(all models\):\s*(\d{1,3})% used")
 
 # The task given to the distiller. /engram:review's SKILL.md gives its subagent the same words.
 TASK = """Read the instructions in `{prompt}` and follow them exactly.
@@ -121,7 +128,7 @@ def run_claude(task, model, cwd=None, timeout=CALL_TIMEOUT):
         return {"reply": "", "cost_usd": None, "exit": None, "error": "claude not found on PATH"}
     env = dict(os.environ, ENGRAM_DISTILLING="1")
     try:
-        r = subprocess.run([exe, "-p", "--model", model, "--allowedTools", "Read", "--output-format", "json", task],
+        r = subprocess.run([exe, "-p", "--model", model, "--allowedTools", "Read", *LEAN_FLAGS, "--output-format", "json", task],
                            capture_output=True, text=True, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                            timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -133,3 +140,21 @@ def run_claude(task, model, cwd=None, timeout=CALL_TIMEOUT):
     err = None if r.returncode == 0 and not out.get("is_error") else f"exit {r.returncode}: {str(out.get('result'))[:200]}"
     return {"reply": (out.get("result") or "").strip(), "cost_usd": out.get("total_cost_usd"),
             "exit": r.returncode, "error": err}
+
+
+def weekly_usage_percent(timeout=USAGE_TIMEOUT):
+    """Share of the weekly plan usage already spent, from `claude -p "/usage"`; None when it cannot be read.
+
+    The command makes no model call (HANDOFF.md section 12). The wording is not a documented interface, so a
+    line that does not match reads as None and the caller must decide; the worker stops.
+    """
+    exe = shutil.which("claude")
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "-p", "/usage"], capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                           env=dict(os.environ, ENGRAM_DISTILLING="1"), timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    m = WEEK_LINE.search(r.stdout)
+    return int(m.group(1)) if r.returncode == 0 and m else None
