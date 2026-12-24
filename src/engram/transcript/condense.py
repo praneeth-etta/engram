@@ -57,11 +57,12 @@ def _lines(events):
                 yield f"{pre}RESULT: {_cut(e.text, LIMITS['result'])}"
 
 
-def condense(session_id, events, meta, signals, events_sha=None):
+def condense(session_id, events, meta, signals, events_sha=None, title=""):
     cwd = meta.get("cwd") or ""
     head = [
         f"# Session digest {session_id}",
         f"project: {os.path.basename(cwd.rstrip('/')) or 'unknown'}",
+        f"title: {' '.join(title.split()) or '-'}",
         f"cwd: {cwd}",
         f"branch: {meta.get('git_branch') or '-'}",
         f"time: {meta.get('started') or '?'} to {meta.get('ended') or '?'}",

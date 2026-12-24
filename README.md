@@ -95,8 +95,39 @@ The first session creates `~/.engram/` and does nothing else. Past sessions are 
 | `/engram:note [what]`  | Draft a card from the current session; saved only when you say so         | the current session              |
 | `/engram:review`       | Distil any pending sessions, then accept, edit, or discard each candidate | one subagent per pending session |
 | `/engram:find <words>` | Search your cards                                                         | minimal                          |
+| `/engram-queue`        | See the sessions engram is waiting on, distilling, or has done; skip or unskip one  | none                |
 | `/engram:backfill`     | *Planned:* preview past sessions and distil the ones you pick             | after you confirm                |
 | `/engram:tidy`         | *Planned:* merge duplicates, link related cards, propose pattern cards    | yes                              |
+
+### Seeing and controlling the queue
+
+`/engram-queue` (with a hyphen: Claude Code command names cannot hold a colon) opens a pane beside the chat
+with the sessions engram has taken on, newest first:
+
+```
+engram · 2 of 5 today · 3 cards to review
+
+This session                          when it ends
+Pause at weekly usage limit           distilling
+Recover worker after crash            skipped
+Fix retry on 429                      waiting
+Wire the queue pane                   done
+```
+
+- **waiting**: passed the gate and not distilled yet. **skipped**: you set it aside; engram will not distil
+  it. **distilling**: engram is on it now. **done**: distilled in the last 7 days; its cards, if any, wait in
+  `/engram:review`. Sessions the gate passed over are not listed.
+- The top line shows background distils today against `daily_cap` (or `manual`) and cards to review. If the
+  worker is paused at the weekly usage limit, a line under it says so.
+- ↑↓ move. **Enter or ←/→** on a waiting row skips it, and on a skipped row makes it wait again: the state
+  changes in place, so there is nothing to confirm. **This session** flips the same way; in auto mode it is
+  the reliable moment to skip, because a session is distilled soon after the next one starts. Distilling and
+  done rows cannot change; Enter says why. Esc closes.
+- `/engram-queue skip` skips the session you are in, `/engram-queue skip <id>` a waiting session by id prefix
+  (6 or more characters), and `/engram-queue text` prints the list as plain text.
+
+The command costs no model usage. It needs a Claude Code that supports plugin modules (checked on 2.1.353);
+without that, the rest of engram works as before.
 
 ## Daily use
 
@@ -145,7 +176,8 @@ Set `ENGRAM_HOME` to keep the treasury somewhere other than `~/.engram`.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests
+python3 -m unittest discover -s tests   # Python: parsing, gate, worker, CLI
+claude plugin test .                    # the TypeScript module behind /engram-queue (hooks/register.tsx)
 ```
 
 Tests never call a model: they put a fake `claude` on `PATH` and use temporary directories. The distil prompt
