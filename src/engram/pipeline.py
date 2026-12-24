@@ -14,6 +14,7 @@ import time
 
 from engram import distil, worker
 from engram.store import home
+from engram.store.redact import redact
 from engram.transcript import condense, gate, parse
 
 MAX_PER_START = 20
@@ -73,14 +74,22 @@ def ignored(cwd, patterns):
 
 
 def process_entry(entry, pending_dir, cfg):
-    """Gate one queued session; write its digest if it passes. Returns a gate-log row."""
-    row = {"session_id": entry["session_id"], "t": time.time()}
+    """Gate one queued session; write its digest if it passes. Returns a gate-log row.
+
+    The row carries the project and, once the transcript is read, the session's title (redacted), so the
+    queue view can name it. An ignored session's transcript is not read. A session the developer skipped is
+    gated like any other, and if it passes its digest is set aside as pending/<id>.skipped, so the skip can be
+    undone (cli.py unskip) without the session being lost."""
+    cwd = (entry.get("cwd") or "").rstrip("/")
+    row = {"session_id": entry["session_id"], "t": time.time(), "project": os.path.basename(cwd) or "unknown"}
     if ignored(entry.get("cwd"), cfg["ignore"]):
         return dict(row, result="ignored")
     path = entry["transcript_path"]
     if not os.path.isfile(path):
         return dict(row, result="missing")
     events = parse.parse_session(path)
+    title = parse.title(path, events)
+    row["title"] = redact(title)
     ok, sig = gate.passes(events)
     row.update(score=gate.score(sig), signals=sorted(sig))
     if not ok:
@@ -88,13 +97,17 @@ def process_entry(entry, pending_dir, cfg):
     sha = parse.events_sha(events)
     if distil.already_distilled(os.path.dirname(pending_dir), entry["session_id"], sha):
         return dict(row, result="unchanged")   # reopened and closed, or resumed with nothing new said or done
-    text = condense.condense(entry["session_id"], events, parse.meta(path), sig, events_sha=sha)
-    condense.write_digest(pending_dir, entry["session_id"], text)
+    text = condense.condense(entry["session_id"], events, parse.meta(path), sig, events_sha=sha,
+                             title=title)
+    path = condense.write_digest(pending_dir, entry["session_id"], text)
+    if entry["session_id"] in distil.skipped_ids(os.path.dirname(pending_dir)):
+        os.replace(path, path[:-len(".md")] + ".skipped")
+        return dict(row, result="skipped")
     return dict(row, result="pending")
 
 
 def prune_pending(pending_dir, now):
-    for p in glob.glob(os.path.join(pending_dir, "*.md")):
+    for p in glob.glob(os.path.join(pending_dir, "*.md")) + glob.glob(os.path.join(pending_dir, "*.skipped")):
         if now - os.path.getmtime(p) > PENDING_DAYS * 86400:
             os.remove(p)
 

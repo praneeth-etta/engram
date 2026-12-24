@@ -11,6 +11,10 @@ build/
 dist/
 .pytest_cache/
 
+# Written by Claude Code when it loads the plugin's TypeScript module (hooks/register.tsx)
+.claude-plugin/types/
+/tsconfig.json
+
 # Raw captures from experiments; scrub before moving anything into tests/
 dumps/
 *.dump.jsonl

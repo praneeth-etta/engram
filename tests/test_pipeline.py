@@ -9,7 +9,7 @@ import unittest
 from unittest import mock
 
 import _path  # noqa: F401
-from engram import pipeline
+from engram import distil, pipeline
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIX = os.path.join(ROOT, "tests", "fixtures", "transcripts")
@@ -84,6 +84,35 @@ class PipelineTest(Base):
         pipeline.on_session_start(self.data)
         self.assertEqual(self.pending(), [])
         self.assertEqual([r["result"] for r in self.log()], ["ignored", "ignored"])
+
+    def test_a_skipped_session_is_gated_and_set_aside(self):
+        os.makedirs(self.data, exist_ok=True)
+        distil.add_skipped(self.data, PASSING[0])
+        distil.add_skipped(self.data, PASSING[0])      # twice: one row
+        self.enqueue(PASSING)
+        self.enqueue(PASSING, sid="other")             # the same transcript under another id waits normally
+        pipeline.on_session_start(self.data)
+        self.assertEqual(self.pending(), [PASSING[0] + ".skipped", "other.md"])
+        self.assertEqual({r["session_id"]: r["result"] for r in self.log()},
+                         {PASSING[0]: "skipped", "other": "pending"})
+        with open(os.path.join(self.data, distil.SKIPPED)) as f:
+            rows = [json.loads(l) for l in f]
+        self.assertEqual([sorted(r) for r in rows], [["session_id", "skip", "t"]])   # an id, a flag, a time
+
+    def test_a_skipped_session_that_fails_the_gate_leaves_nothing(self):
+        distil.add_skipped(self.data, FAILING[0])
+        self.enqueue(FAILING)
+        pipeline.on_session_start(self.data)
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.log()[0]["result"], "dropped")
+
+    def test_old_skipped_digests_are_pruned_too(self):
+        os.makedirs(os.path.join(self.data, "pending"))
+        old = os.path.join(self.data, "pending", "old.skipped")
+        open(old, "w").close()
+        os.utime(old, (time.time() - 91 * 86400,) * 2)
+        pipeline.on_session_start(self.data)
+        self.assertEqual(self.pending(), [])
 
     def test_missing_transcript_and_duplicates(self):
         self.enqueue(PASSING)
@@ -175,3 +204,70 @@ class HookScriptTest(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TitleTest(Base):
+    def write_titled(self, title):
+        """The passing fixture, with Claude Code's title for it replaced."""
+        src = self.transcript(PASSING)
+        with open(src) as f:
+            rows = [json.loads(l) for l in f]
+        for r in rows:
+            if r.get("type") == "ai-title":
+                r["aiTitle"] = title
+        with open(src, "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+
+    def test_title_and_project_reach_the_log_and_the_digest(self):
+        self.write_titled("wire the queue view")
+        self.enqueue(PASSING, cwd="/work/engram/")
+        self.enqueue(FAILING, cwd="/work/other")
+        pipeline.on_session_start(self.data)
+        rows = {r["session_id"]: r for r in self.log()}
+        self.assertEqual((rows[PASSING[0]]["project"], rows[PASSING[0]]["title"]), ("engram", "wire the queue view"))
+        self.assertEqual(rows[FAILING[0]]["project"], "other")
+        self.assertIn("title", rows[FAILING[0]])        # a dropped session is named too
+        head = distil.digest_header(os.path.join(self.data, "pending", PASSING[0] + ".md"))
+        self.assertEqual(head["title"], "wire the queue view")
+
+    def test_title_is_redacted_in_the_log_and_the_digest(self):
+        secret = "ghp_" + "a1B2" * 9
+        self.write_titled(f"rotate token {secret}")
+        self.enqueue(PASSING)
+        pipeline.on_session_start(self.data)
+        with open(os.path.join(self.data, "gate.log.jsonl")) as f:
+            log = f.read()
+        with open(os.path.join(self.data, "pending", PASSING[0] + ".md")) as f:
+            digest = f.read()
+        for text in (log, digest):
+            self.assertNotIn(secret, text)
+        self.assertIn("[REDACTED]", self.log()[0]["title"])
+
+    def test_a_secret_that_crosses_the_title_length_is_still_redacted(self):
+        # No ai-title, so the first prompt is the title; the key starts before character 80 and ends after it.
+        secret = "sk-proj-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789"
+        prompt = "please wire up the deploy script so that it uses my new key " + secret
+        self.assertLess(prompt.index(secret), 80)
+        self.assertGreater(len(prompt), 80)
+        src = self.transcript(PASSING)
+        with open(src) as f:
+            rows = [json.loads(l) for l in f if json.loads(l).get("type") != "ai-title"]
+        rows.insert(0, {"type": "user", "message": {"role": "user", "content": prompt}})
+        with open(src, "w") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        self.enqueue(PASSING)
+        pipeline.on_session_start(self.data)
+        title = self.log()[0]["title"]
+        self.assertIn("[REDACTED]", title)
+        self.assertNotIn("sk-proj-ABC", title)
+        head = distil.digest_header(os.path.join(self.data, "pending", PASSING[0] + ".md"))
+        self.assertNotIn("sk-proj-ABC", head["title"])
+
+    def test_ignored_sessions_are_not_read_for_a_title(self):
+        with open(os.path.join(self.home, "config.toml"), "a") as f:
+            f.write('ignore = ["secret-proj"]\n')
+        self.enqueue(PASSING, cwd="/work/secret-proj")
+        pipeline.on_session_start(self.data)
+        row = self.log()[0]
+        self.assertEqual((row["result"], row["project"]), ("ignored", "secret-proj"))
+        self.assertNotIn("title", row)

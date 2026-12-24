@@ -11,6 +11,8 @@ import os
 import re
 from dataclasses import dataclass, field
 
+from engram.store.redact import redact
+
 CONVERSATION = ("user", "assistant")
 _COMMAND = re.compile(r"<command-name>(.*?)</command-name>", re.S)
 _ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
@@ -123,6 +125,25 @@ def parse_session(transcript_path):
         agent = os.path.basename(p)[len("agent-"):-len(".jsonl")]
         events += parse_file(p, agent=agent)
     return events
+
+
+TITLE_MAX = 80
+
+
+def title(transcript_path, events=()):
+    """A name a person recognises the session by: Claude Code's own title (the last `ai-title` record),
+    else the first prompt. One line, at most TITLE_MAX characters; '' when there is neither.
+
+    Redacted here, on the whole text, before it is shortened: a secret cut in half no longer matches the
+    redaction patterns (they need a minimum length), so shortening first would leave part of it."""
+    text = ""
+    for r in _records(transcript_path):
+        if r.get("type") == "ai-title" and isinstance(r.get("aiTitle"), str) and r["aiTitle"].strip():
+            text = r["aiTitle"]
+    if not text:
+        text = next((e.text for e in events if e.kind == "prompt" and e.agent is None), "")
+    text = " ".join(redact(text).split())
+    return text if len(text) <= TITLE_MAX else text[:TITLE_MAX - 1].rstrip() + "…"
 
 
 def meta(transcript_path):

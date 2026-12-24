@@ -220,9 +220,17 @@ def run(data_dir, today=None):
             digest = _next_digest(data_dir, st["failures"], tried)
             if not digest:
                 break
+            sid = os.path.basename(digest)[:-3]
+            if sid in distil.skipped_ids(data_dir):   # skipped after its digest was written: set it aside
+                tried.add(sid)
+                try:
+                    os.replace(digest, digest[:-3] + ".skipped")
+                except FileNotFoundError:
+                    pass
+                _log(data_dir, {"session_id": sid, "skipped": "skipped by the developer"})
+                continue
             if over_usage_limit(data_dir, cfg, st):
                 break
-            sid = os.path.basename(digest)[:-3]
             tried.add(sid)
             claimed = digest[:-3] + ".distilling"
             try:

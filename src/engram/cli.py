@@ -15,8 +15,13 @@ Review commands take the working-state directory with --data (the plugin data di
   cli.py inbox                                  candidates awaiting review
   cli.py --data D accept <name> [--edited]      [< edited card JSON]  move a candidate into the treasury
   cli.py --data D discard <name>
+  cli.py --data D queue [--json] [--session ID]  what is waiting, being distilled, given up, dropped; today's spend
+  cli.py --data D skip <id-prefix>              set a waiting session's digest aside; the worker passes it over
+  cli.py --data D skip --session <full id>      the same for a session with no digest yet, such as the current one
+  cli.py --data D unskip <id-prefix>            undo a skip: the session waits again (--session as for skip)
 """
 import argparse
+import datetime
 import glob
 import json
 import os
@@ -27,7 +32,7 @@ import time
 if __package__ in (None, ""):
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from engram import distil  # noqa: E402
+from engram import distil, status  # noqa: E402
 from engram.store import cards, home, index  # noqa: E402
 
 
@@ -146,6 +151,92 @@ def cmd_pending(args, stdin, out):
     return 0
 
 
+def cmd_queue(args, stdin, out):
+    snap = status.snapshot(_data_dir(args), home.load_config(), datetime.date.today().isoformat(),
+                           session_id=args.session)
+    print(json.dumps(snap) if args.json else status.render_text(snap), file=out)
+    return 0
+
+
+SESSION_ID = re.compile(r"[A-Za-z0-9_-]{6,128}\Z")   # a prefix of at least 6 characters, or a whole id
+
+
+def _find(d, session_id, exts, exact):
+    """Digests in pending/ with one of exts whose session id is session_id (exact) or starts with it."""
+    found = {}
+    for ext in exts:
+        for p in glob.glob(os.path.join(d, "pending", "*" + ext)):
+            sid = os.path.basename(p)[:-len(ext)]
+            if sid == session_id if exact else sid.startswith(session_id):
+                found.setdefault(sid, []).append(p)
+    return found
+
+
+def _one(found, args, out, none_text):
+    """The one session id found, or None after saying why not. With --session the id need not have a digest."""
+    if len(found) > 1:
+        print("error: more than one session starts with that: " + ", ".join(sorted(found)), file=out)
+        return None
+    if not found and not args.session:
+        print(f"error: {none_text} (see: queue)", file=out)
+        return None
+    return next(iter(found)) if found else args.id
+
+
+def cmd_skip(args, stdin, out):
+    """Do not distil a session: its digest is set aside as pending/<id>.skipped, and `unskip` undoes it.
+    A digest the worker is distilling right now cannot be stopped: nothing changes."""
+    d = _data_dir(args)
+    if not SESSION_ID.match(args.id):
+        print("error: that is not a session id (6 or more letters, digits, - or _)", file=out)
+        return 2
+    found = _find(d, args.id, (".md", ".distilling", ".skipped"), args.session)
+    sid = _one(found, args, out, "no waiting session starts with that")
+    if sid is None:
+        return 2
+    paths = found.get(sid, [])
+    if any(p.endswith(".distilling") for p in paths):
+        print(f"error: {sid} is being distilled right now and cannot be stopped; "
+              "discard its candidates in /engram:review when it finishes", file=out)
+        return 2
+    # Set the digest aside before recording the skip: the worker claims a digest by renaming it too, so if it
+    # took this one between _find and here, the rename fails and nothing is recorded.
+    for p in paths:
+        if p.endswith(".md"):
+            try:
+                os.replace(p, p[:-len(".md")] + ".skipped")
+            except FileNotFoundError:
+                if os.path.exists(p[:-len(".md")] + ".distilling"):
+                    print(f"error: {sid} was just taken by the worker and cannot be stopped; "
+                          "discard its candidates in /engram:review when it finishes", file=out)
+                    return 2
+    distil.set_skipped(d, sid, True)
+    print(f"skipped: {sid}", file=out)
+    return 0
+
+
+def cmd_unskip(args, stdin, out):
+    """Undo a skip: the set-aside digest waits again, or the current session is queued when it ends."""
+    d = _data_dir(args)
+    if not SESSION_ID.match(args.id):
+        print("error: that is not a session id (6 or more letters, digits, - or _)", file=out)
+        return 2
+    found = _find(d, args.id, (".skipped",), args.session)
+    sid = _one(found, args, out, "no skipped session starts with that")
+    if sid is None:
+        return 2
+    # Record first, then rename: a worker that sees the .md while the id is still marked skipped would set it
+    # aside again.
+    distil.set_skipped(d, sid, False)
+    for p in found.get(sid, []):
+        try:
+            os.replace(p, p[:-len(".skipped")] + ".md")
+        except FileNotFoundError:
+            pass   # moved meanwhile (another unskip, or pruned): the skip is undone all the same
+    print(f"waiting: {sid}", file=out)
+    return 0
+
+
 def cmd_context(args, stdin, out):
     lines = distil.context_lines(args.project)
     print("\n".join(lines) if lines else f"no existing cards for project {args.project}", file=out)
@@ -252,6 +343,13 @@ def main(argv=None, stdin=None, out=None):
     f.add_argument("--project")
     f.add_argument("--limit", type=int, default=10)
     sub.add_parser("pending")
+    q = sub.add_parser("queue")
+    q.add_argument("--json", action="store_true", help="the same data as JSON, for the pane")
+    q.add_argument("--session", help="the current session's id, to say what will happen to it")
+    for name in ("skip", "unskip"):
+        k = sub.add_parser(name)
+        k.add_argument("id")
+        k.add_argument("--session", action="store_true", help="the id is a whole session id, with or without a digest")
     sub.add_parser("config")
     sub.add_parser("context").add_argument("project")
     sub.add_parser("add-candidates").add_argument("session_id")
@@ -262,7 +360,7 @@ def main(argv=None, stdin=None, out=None):
     sub.add_parser("discard").add_argument("name")
     args = p.parse_args(argv)
     handlers = {"init": cmd_init, "write-card": cmd_write_card, "index": cmd_index, "find": cmd_find,
-                "pending": cmd_pending, "config": cmd_config, "context": cmd_context, "add-candidates": cmd_add_candidates,
+                "pending": cmd_pending, "queue": cmd_queue, "skip": cmd_skip, "unskip": cmd_unskip, "config": cmd_config, "context": cmd_context, "add-candidates": cmd_add_candidates,
                 "inbox": cmd_inbox, "accept": cmd_accept, "discard": cmd_discard}
     return handlers[args.cmd](args, stdin, out)
 

@@ -1,5 +1,6 @@
 {
   "description": "engram: queue ended sessions; at session start, gate and condense them",
+  "modules": ["./register.tsx"],
   "hooks": {
     "SessionStart": [
       { "hooks": [ { "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/src/engram/hooks/session_start.py\"" } ] }

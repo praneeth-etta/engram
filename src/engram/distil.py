@@ -73,6 +73,42 @@ def already_distilled(data_dir, session_id, events_sha):
     return False
 
 
+SKIPPED = "skipped.jsonl"
+
+
+def skipped_ids(data_dir):
+    """Session ids the developer said not to distil, from skipped.jsonl; ids only, nothing from the session.
+
+    A skip can be undone: each row is {"session_id", "t", "skip": true|false} and the latest row for an id wins.
+    A row without "skip" (written before skips could be undone) is a skip."""
+    latest = {}
+    try:
+        with open(os.path.join(data_dir, SKIPPED), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict) and isinstance(row.get("session_id"), str):
+                    latest[row["session_id"]] = row.get("skip", True) is not False
+    except OSError:
+        pass
+    return {sid for sid, skip in latest.items() if skip}
+
+
+def set_skipped(data_dir, session_id, skip=True):
+    """Skip a session, or undo the skip. Writes a row only when it changes something."""
+    if (session_id in skipped_ids(data_dir)) == skip:
+        return
+    os.makedirs(data_dir, exist_ok=True)
+    with open(os.path.join(data_dir, SKIPPED), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"session_id": session_id, "t": time.time(), "skip": skip}) + "\n")
+
+
+def add_skipped(data_dir, session_id):
+    set_skipped(data_dir, session_id, True)
+
+
 def build_task(digest_path, context):
     return TASK.format(prompt=PROMPT, digest=digest_path, context="\n".join(context) or "none")
 

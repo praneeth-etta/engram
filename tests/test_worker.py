@@ -9,7 +9,7 @@ from unittest import mock
 
 import _fake_claude
 import _path  # noqa: F401
-from engram import pipeline, worker
+from engram import distil, pipeline, worker
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIX = os.path.join(ROOT, "tests", "fixtures", "transcripts")
@@ -216,6 +216,22 @@ class WeeklyLimitTest(Base):
 def home_cfg():
     from engram.store import home
     return home.load_config()
+
+
+class SkippedSessionTest(Base):
+    def test_a_skipped_digest_is_set_aside_without_a_model_call(self):
+        self.digest("keep")
+        self.digest("skipme", age=100)             # older, so it would be taken first
+        distil.add_skipped(self.data, "skipme")
+        self.assertEqual(worker.run(self.data, TODAY), 1)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.data, "pending"))), ["skipme.skipped"])   # kept, for unskip
+        self.assertEqual(len(self.fake_calls()), 1)
+        self.assertIn("keep.distilling", self.fake_calls()[0]["argv"][-1])   # claimed before the call
+        self.assertEqual(worker.load_state(self.data, TODAY)["count"], 1)   # the skip cost no call against the cap
+        with open(os.path.join(self.data, "worker.log.jsonl")) as f:
+            rows = [json.loads(l) for l in f]
+        self.assertEqual(rows[0]["session_id"], "skipme")
+        self.assertIn("skipped", rows[0])
 
 
 class CrashRecoveryTest(Base):

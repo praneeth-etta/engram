@@ -138,3 +138,33 @@ class EventsShaTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TitleTest(unittest.TestCase):
+    def test_title_is_the_last_ai_title(self):
+        self.assertEqual(parse.title(ERR, parse.parse_file(ERR)), "scrubbed title")
+
+    def test_no_ai_title_falls_back_to_the_first_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "s.jsonl")
+            with open(p, "w") as f:
+                for text in ("fix the  flaky\nlogin test", "then the docs"):
+                    f.write(json.dumps({"type": "user", "message": {"role": "user", "content": text}}) + "\n")
+            self.assertEqual(parse.title(p, parse.parse_file(p)), "fix the flaky login test")
+
+    def test_title_is_one_short_line_and_the_newest_wins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "s.jsonl")
+            with open(p, "w") as f:
+                f.write(json.dumps({"type": "ai-title", "aiTitle": "old name"}) + "\n")
+                f.write(json.dumps({"type": "ai-title", "aiTitle": "new\n name " + "x" * 100}) + "\n")
+            t = parse.title(p)
+            self.assertTrue(t.startswith("new name x"))
+            self.assertEqual(len(t), parse.TITLE_MAX)
+            self.assertTrue(t.endswith("…"))
+
+    def test_nothing_to_name_it_by(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "s.jsonl")
+            open(p, "w").close()
+            self.assertEqual(parse.title(p), "")
